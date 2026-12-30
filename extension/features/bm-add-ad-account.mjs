@@ -18,6 +18,7 @@ export const BM_ADD_AD_ACCOUNT_ACCESS_LEVELS = Object.freeze([
 ]);
 
 const ACCESS_LEVEL_IDS = new Set(BM_ADD_AD_ACCOUNT_ACCESS_LEVELS.map(item => item.id));
+const pendingAccess = { kind: 'success', submitted: true, reason: '已提交访问权限申请，待原所有者审批' };
 const GLOBAL_STOP_CODES = new Set([
   'AUTH_MISSING',
   'AUTH_EXPIRED',
@@ -119,7 +120,8 @@ export function createBmAddAdAccountController({
 }) {
   const queues = new Map();
 
-  async function verifyAdAccountInBm(scope, bmId, adAccountId, mode, signal, challengeCtx = null) {
+  async function verifyAdAccountInBm(scope, bmId, item, signal, challengeCtx = null) {
+    const { adAccountId, mode } = item;
     const readRes = await scope.adapter.execute(
       'listBmAdAccounts',
       { bmId },
@@ -155,6 +157,21 @@ export function createBmAddAdAccountController({
 
     const items = Array.isArray(readRes.data?.items) ? readRes.data.items : [];
     const matched = items.find(acc => acc.adAccountId === adAccountId);
+    if (mode === 'request') {
+      const outcome = matched?.outcome ?? readRes.data?.outcome;
+      // An unchanged shared listing cannot confirm a newly requested access level.
+      const unchanged = !matched || (item.existingSharedUnverified && matched.ownership !== 'owned');
+      if (outcome === 'requested' || (!outcome && unchanged && item.subStatus === 'submitted')) {
+        return { ...pendingAccess, checked: true };
+      }
+      if (!outcome && item.existingSharedUnverified && matched && matched.ownership !== 'owned') {
+        return {
+          kind: 'unknown',
+          reason: '当前 BM 原已有共享访问，列表无法核实新申请的权限级别是否已生效，结果待核验',
+          checked: true
+        };
+      }
+    }
     if (!matched) {
       return {
         kind: 'unknown',
@@ -243,7 +260,8 @@ export function createBmAddAdAccountController({
         if (res.data?.acknowledged !== true) {
           return { kind: 'unknown', reason: '增加广告账户回执不明确，结果待核验' };
         }
-        return verifyAdAccountInBm(scope, execCtx.bmId, item.adAccountId, item.mode, sessionSignal, {
+        if (!isClaim && res.data.outcome === 'requested') return pendingAccess;
+        return verifyAdAccountInBm(scope, execCtx.bmId, item, sessionSignal, {
           batchId: meta?.batchId,
           itemKey: item.itemKey,
           execCtx,
@@ -251,7 +269,7 @@ export function createBmAddAdAccountController({
         });
       },
       check: async (item, execCtx, _submitContext, meta) => {
-        return verifyAdAccountInBm(scope, execCtx.bmId, item.adAccountId, item.mode, sessionSignal, {
+        return verifyAdAccountInBm(scope, execCtx.bmId, item, sessionSignal, {
           batchId: meta?.batchId,
           itemKey: item.itemKey,
           execCtx,
@@ -279,7 +297,9 @@ export function createBmAddAdAccountController({
           if (readRes.data?.complete === false) return { kind: 'unknown', confirmedNotApplied: false };
           const items = Array.isArray(readRes.data?.items) ? readRes.data.items : [];
           const matched = items.find(acc => acc.adAccountId === item.adAccountId);
-          const applied = Boolean(matched) && (item.mode !== 'claim' || matched.ownership === 'owned');
+          const applied = Boolean(matched) &&
+            (item.mode !== 'claim' || matched.ownership === 'owned') &&
+            !(item.mode === 'request' && item.existingSharedUnverified && matched.ownership !== 'owned');
           if (applied) return { kind: 'success' };
           // Access requests may be pending owner approval even when absent from listBmAdAccounts; fail-closed.
           return { kind: 'unknown', confirmedNotApplied: item.mode === 'claim' };
@@ -342,6 +362,12 @@ export function createBmAddAdAccountController({
 
     const existingIds = new Map();
     const listRes = await scope.adapter.execute('listBmAdAccounts', { bmId: targetBmId }, scope.context, { signal });
+    const listCheckIncomplete = !listRes.ok || listRes.data?.complete === false;
+    const listWarning = !listRes.ok
+      ? '当前 BM 广告账户列表读取失败，未能完成已有资产核对，可能存在重复或归属风险，请谨慎确认。'
+      : listCheckIncomplete
+        ? '当前 BM 广告账户列表分页未完整，部分已有资产未核对，可能存在重复或归属风险，请谨慎确认。'
+        : '';
     if (listRes.ok && Array.isArray(listRes.data?.items)) {
       for (const acc of listRes.data.items) {
         if (acc.adAccountId) existingIds.set(acc.adAccountId, acc);
@@ -351,7 +377,7 @@ export function createBmAddAdAccountController({
     const rows = parsed.items.map(target => {
       const existing = existingIds.get(target.adAccountId);
       const alreadyOwned = existing?.ownership === 'owned';
-      const alreadyPresent = Boolean(existing) && (mode === 'request' || alreadyOwned);
+      const existingSharedUnverified = mode === 'request' && Boolean(existing) && !alreadyOwned;
       const itemKey = `bm_add_ad_account:${targetBmId}:${mode}:${target.adAccountId}`;
       return Object.freeze({
         itemKey,
@@ -361,10 +387,13 @@ export function createBmAddAdAccountController({
         mode,
         accessLevel: mode === 'request' ? accessLevel : null,
         name: existing?.name || '',
-        status: alreadyPresent ? 'skipped' : 'ready',
-        reason: alreadyPresent
-          ? (alreadyOwned ? '已属于本 BM 自有广告账户，无需重复操作' : '已在当前 BM 广告账户列表中，跳过重复申请')
-          : (mode === 'claim' ? '待认领归属权（不可逆操作）' : '待申请访问权限')
+        existingSharedUnverified,
+        status: alreadyOwned ? 'skipped' : 'ready',
+        reason: alreadyOwned
+          ? '已属于本 BM 自有广告账户，无需重复操作'
+          : existingSharedUnverified
+            ? '当前 BM 已存在共享访问，但现有权限级别未核实，可继续提交权限申请'
+            : (mode === 'claim' ? '待认领归属权（不可逆操作）' : '待申请访问权限')
       });
     });
 
@@ -381,6 +410,8 @@ export function createBmAddAdAccountController({
       modeLabel: BM_ADD_AD_ACCOUNT_MODE_LABELS[mode],
       accessLevel: mode === 'request' ? accessLevel : null,
       accessLevelLabel: mode === 'request' ? levelLabel : '',
+      listCheckIncomplete,
+      listWarning,
       irreversibleWarning: mode === 'claim'
         ? '注意：获取归属权将把广告账户永久纳入当前 BM 名下且不可逆转，请确认目标账户当前无其他归属 BM。'
         : '',
@@ -414,6 +445,7 @@ export function createBmAddAdAccountController({
         itemKey: row.itemKey,
         bmId: row.bmId,
         adAccountId: row.adAccountId,
+        existingSharedUnverified: row.existingSharedUnverified,
         mode: row.mode,
         accessLevel: row.accessLevel,
         label: `act_${row.adAccountId}${row.name ? ` · ${row.name}` : ''}`
@@ -435,10 +467,12 @@ export function createBmAddAdAccountController({
     };
   }
 
-  async function resume(bmId) {
+  async function resume(bmId, batchId) {
     const { queue } = ensureQueue(bmId);
     await queue.ready;
-    return queue.resume();
+    if (batchId !== undefined) return queue.resume(batchId);
+    const paused = queue.snapshot().batches.filter(batch => batch.status === 'paused');
+    await Promise.all(paused.map(batch => queue.resume(batch.id)));
   }
 
   function getQueue(bmId) {

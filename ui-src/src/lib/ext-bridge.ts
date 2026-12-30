@@ -1,4 +1,5 @@
 export { createEnvironment } from '@ext/environment.mjs';
+export { restrictStorageAccess } from '@ext/storage-access.mjs';
 export { WorkbenchSession } from '@ext/session.mjs';
 export { CONNECTION_KEY, ENVIRONMENT_KEY, loadPreferences } from '@ext/runtime-config.mjs';
 export { buildSanitizedDiagnosticsSummary, recordDiagnostic } from '@ext/session-diagnostics.mjs';
@@ -209,7 +210,7 @@ export async function loadWorkbenchFeatures(): Promise<LoadedFeatureModule[]> {
 }
 
 interface ChromeStorageAreaShim {
-  setAccessLevel(opts: { accessLevel: string }): Promise<void>;
+  setAccessLevel?(opts: { accessLevel: string }): Promise<void>;
   get(keys?: string | string[] | Record<string, unknown> | null): Promise<Record<string, unknown>>;
   set(items: Record<string, unknown>): Promise<void>;
   remove(keys: string | string[]): Promise<void>;

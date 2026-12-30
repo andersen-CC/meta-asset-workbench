@@ -44,6 +44,28 @@ const businessId = value => typeof value === 'string' && /^\d+$/.test(value);
 const scopeId = value => typeof value === 'string' && /^(?:\d+|ACCOUNT|PERSONAL)$/.test(value);
 const V1_KINDS = new Set(['share', 'assign']);
 
+function keyOf(item) {
+  return typeof item.itemKey === 'string' && item.itemKey.trim()
+    ? item.itemKey.trim()
+    : `${item.pixelId}.${item.targetId}`;
+}
+
+function clearSingleRetry(batch) {
+  delete batch.singleRetryKey;
+  delete batch.restorePausedAfterSingleRetry;
+  delete batch.pausedReasonBeforeRetry;
+}
+
+function finishSingleRetry(batch, item) {
+  if (!batch.singleRetryKey || batch.singleRetryKey !== keyOf(item)) return;
+  if (batch.restorePausedAfterSingleRetry && batch.status === 'running' && !batch.platformPaused &&
+      batch.items.some(row => row.status === 'queued')) {
+    batch.status = 'paused';
+    batch.reason = batch.pausedReasonBeforeRetry || '操作员已暂停';
+  }
+  clearSingleRetry(batch);
+}
+
 export const QUEUE_POLICIES = Object.freeze({
   share: Object.freeze({ delayRange: Object.freeze([2000, 5000]), maxItems: Infinity }),
   assign: Object.freeze({ delayRange: Object.freeze([2000, 5000]), maxItems: Infinity }),
@@ -147,6 +169,10 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
   const listeners = new Set();
   const batches = new Map();
   const checking = new Map();
+  // Each confirmed row belongs to one batch. Epochs expire with the archived rows.
+  const itemEpochs = new WeakMap();
+  const getItemEpoch = item => itemEpochs.get(item) ?? 0;
+  const bumpItemEpoch = item => itemEpochs.set(item, getItemEpoch(item) + 1);
   let timer;
   let inFlight;
   let preparing;
@@ -254,7 +280,8 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
     let candidate;
     for (const batch of batches.values()) {
       if (batch.status !== 'running' || checking.has(batch.id) || batch === inFlight) continue;
-      const item = batch.items.find(row => row.status === 'queued');
+      const item = batch.items.find(row => row.status === 'queued' &&
+        (!batch.singleRetryKey || keyOf(row) === batch.singleRetryKey));
       if (item) {
         candidate ??= {batch, item};
       } else {
@@ -270,6 +297,7 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
   }
   async function dispatch(batch, item) {
     inFlight = batch;
+    bumpItemEpoch(item);
     let gate;
     if (beforeSubmit) {
       preparing = batch;
@@ -282,6 +310,7 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
       if (preparing !== batch || platformStopped || batch.status !== 'running' || item.status !== 'queued') {
         preparing = undefined;
         inFlight = undefined;
+        clearSingleRetry(batch);
         if (platformStopped && batch.status === 'running') pause(batch.id,'操作环境已暂停');
         schedule();
         return;
@@ -289,6 +318,7 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
       preparing = undefined;
       if (gate?.ok !== true) {
         inFlight = undefined;
+        clearSingleRetry(batch);
         if (kind === 'share' && gate?.code === 'TARGET_BM_NOT_FOUND') {
           batch.status = 'target-missing';
           batch.reason = '查询不到对应的 BM ID';
@@ -302,6 +332,7 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
         item.reason = gate.skipReason;
         item.checkedAt = clock.now();
         item.recheck = gate.recheck === true;
+        finishSingleRetry(batch, item);
         inFlight = undefined;
         save(batch);
         schedule();
@@ -321,6 +352,7 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
         // arrived while Chrome was saving the dispatch.
         if (item.status === 'in-flight') item.status = 'queued';
         delete item.sentAt;
+        clearSingleRetry(batch);
         if (batch.status === 'running') {
           batch.status = 'paused';
           batch.reason = durable ? '操作环境已暂停' : '批次未能保存，请核实本地存储后继续';
@@ -352,7 +384,10 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
         : await invoke(check, item, undefined, { batchId: batch.id });
       if (closed) return;
     }
+    // Invalidate reads that began while the write was already in flight.
+    bumpItemEpoch(item);
     applyResult(batch, item, result);
+    finishSingleRetry(batch, item);
     batch.nextAt = nextAt = clock.now() + nextDelayMs();
     save(batch);
     inFlight = undefined;
@@ -365,12 +400,14 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
     const reason = result.reason ?? '';
     item.reason = reason;
     delete item.retryableChallenge;
+    delete item.subStatus;
     if (checked) item.checkedAt = clock.now();
     if (result.recheck === true) item.recheck = true;
     else delete item.recheck;
     switch (result.kind) {
       case 'success':
         item.status = 'success';
+        item.subStatus = result.submitted === true ? 'submitted' : 'applied';
         break;
       case 'account-error':
         if (kind === 'assign') {
@@ -424,6 +461,7 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
     for (const batch of batches.values()) {
       if (batch !== currentBatch && !['running', 'paused'].includes(batch.status)) continue;
       batch.platformPaused = true;
+      if (batch !== inFlight) clearSingleRetry(batch);
       if (!['source-restricted', 'target-missing'].includes(batch.status)) {
         batch.status = 'paused';
         batch.reason = waitingForPlatform() ? platformWait.reason : reason || '平台要求暂停批次';
@@ -438,6 +476,7 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
     if (!owned || closed || !batch) return;
     if (Number.isFinite(retryAt)) return pauseForPlatform(reason, retryAt);
     if (batch.status !== 'running') return;
+    if (batch !== inFlight) clearSingleRetry(batch);
     batch.status = 'paused';
     batch.reason = reason;
     save(batch);
@@ -467,11 +506,14 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
       for (const item of items) {
         if (stopObserver?.sync() || initialStopCount !== stopCount || waitingForPlatform()) break;
         const skipped = item.status === 'skipped';
+        const startEpoch = getItemEpoch(item);
         const result = await invoke(check, item, undefined, { batchId: id });
         if (closed) return;
+        if (getItemEpoch(item) !== startEpoch || item.status === 'in-flight') continue;
         applyResult(batch, item, result, true);
         if (skipped) {
           item.status = 'skipped';
+          delete item.subStatus;
           if (result.kind !== 'success') item.recheck = true;
         }
         save(batch);
@@ -493,6 +535,7 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
     }
     nextAt = Math.max(nextAt, batch.nextAt || 0);
     if (sent || batch.status === 'running') {
+      clearSingleRetry(batch);
       if (!['source-restricted','target-missing'].includes(batch.status)) {
         batch.status = 'paused';
         batch.reason = '工作台已关闭';
@@ -594,7 +637,9 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
     },
     resume(id) {
       const batch = batches.get(id);
-      if (!owned || closed || sourceRestriction || batch?.status !== 'paused' || stopObserver?.sync() || platformStops?.current() || waitingForPlatform()) return;
+      const canResume = batch?.status === 'paused' || (batch?.status === 'running' && batch.singleRetryKey);
+      if (!owned || closed || sourceRestriction || !canResume || stopObserver?.sync() || platformStops?.current() || waitingForPlatform()) return;
+      clearSingleRetry(batch);
       batch.status = 'running';
       delete batch.platformPaused;
       delete batch.pauseCode;
@@ -614,7 +659,10 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
       if (!target) {
         return queue.resume(id);
       }
+      clearSingleRetry(batch);
+      bumpItemEpoch(target);
       target.status = 'queued';
+      delete target.subStatus;
       target.reason = '安全验证已通过，正在原样重试…';
       delete target.retryableChallenge;
       delete target.sentAt;
@@ -636,7 +684,9 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
       const targetKey = typeof itemKey === 'string' ? itemKey.trim() : '';
       const target = targetKey ? batch.items.find(row => row.itemKey === targetKey) : null;
       if (!target) return false;
+      bumpItemEpoch(target);
       target.status = 'unknown';
+      delete target.subStatus;
       target.sentAt ??= clock.now();
       target.reason = reason;
       delete target.retryableChallenge;
@@ -649,7 +699,9 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
       const targetKey = typeof itemKey === 'string' ? itemKey.trim() : '';
       const target = targetKey ? batch.items.find(row => row.itemKey === targetKey) : null;
       if (!target) return false;
+      bumpItemEpoch(target);
       target.status = 'success';
+      target.subStatus = 'applied';
       target.checkedAt = clock.now();
       target.reason = reason;
       delete target.retryableChallenge;
@@ -667,6 +719,7 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
     abandon(id) {
       const batch = batches.get(id);
       if (!owned || closed || !batch) return;
+      clearSingleRetry(batch);
       for (const row of batch.items) {
         if (row.status === 'queued' || row === awaitingSave) {
           row.status = 'abandoned';
@@ -689,25 +742,24 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
       }
       if (typeof check !== 'function') return { ok: false, reason: '回查契约未配置' };
       const targetKey = typeof itemKey === 'string' ? itemKey.trim() : '';
-      const item = batch.items.find(row => {
-        const k = typeof row?.itemKey === 'string' && row.itemKey.trim()
-          ? row.itemKey.trim()
-          : (row?.pixelId !== undefined && row?.targetId !== undefined ? `${row.pixelId}.${row.targetId}` : '');
-        return k === targetKey;
-      });
+      const item = batch.items.find(row => keyOf(row) === targetKey);
       if (!item) return { ok: false, reason: '未找到对应记录' };
       const wasFailed = item.status === 'failed';
       const wasSkipped = item.status === 'skipped';
+      const startEpoch = getItemEpoch(item);
       const result = await invoke(check, item, undefined, { batchId: id });
-      if (closed) return { ok: false, reason: '工作台已关闭' };
+      if (closed || getItemEpoch(item) !== startEpoch || item.status === 'in-flight') {
+        return { ok: false, stale: true, reason: '该项状态已更新，已忽略过期回查结果' };
+      }
       if (wasFailed && result.kind !== 'success' && !['global-error', 'source-restricted'].includes(result.kind)) {
         item.status = 'failed';
         item.checkedAt = clock.now();
-        item.reason = result.reason || item.reason || '回查确认尚未生效';
+        if (!item.reason?.trim()) item.reason = result.reason || '回查确认尚未生效';
       } else {
         applyResult(batch, item, result, true);
         if (wasSkipped) {
           item.status = 'skipped';
+          delete item.subStatus;
           if (result.kind !== 'success') item.recheck = true;
           else delete item.recheck;
         }
@@ -723,14 +775,21 @@ export function openBatchQueue({context, kind, submit, check, checkSource, befor
         return { ok: false, reason: '当前处于暂停或平台等待状态，暂无法重试' };
       }
       const targetKey = typeof itemKey === 'string' ? itemKey.trim() : '';
-      const item = batch.items.find(row => {
-        const k = typeof row?.itemKey === 'string' && row.itemKey.trim()
-          ? row.itemKey.trim()
-          : (row?.pixelId !== undefined && row?.targetId !== undefined ? `${row.pixelId}.${row.targetId}` : '');
-        return k === targetKey && row.status === 'failed';
-      });
+      const item = batch.items.find(row => keyOf(row) === targetKey && row.status === 'failed');
       if (!item) return { ok: false, reason: '未找到可重试的失败记录' };
+      const overlapReason = isV1Kind
+        ? pendingReason(item.pixelId, item.targetId, id)
+        : pendingReasonByKey(item.itemKey, id);
+      if (overlapReason) return { ok: false, reason: overlapReason };
+      if (batch.singleRetryKey) return { ok: false, reason: '请等待当前单项重试结束' };
+      if (batch.status === 'paused' && batch.items.some(row => row.status === 'queued')) {
+        batch.singleRetryKey = targetKey;
+        batch.restorePausedAfterSingleRetry = true;
+        batch.pausedReasonBeforeRetry = batch.reason;
+      }
+      bumpItemEpoch(item);
       item.status = 'queued';
+      delete item.subStatus;
       item.reason = '正在重试补发…';
       delete item.sentAt;
       delete item.checkedAt;

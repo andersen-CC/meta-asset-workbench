@@ -22,6 +22,12 @@ import {
 } from '@/components/ui/collapsible';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
+  classifyExecutionItem,
+  EXECUTION_STATUS,
+  RESULT_CATEGORIES,
+  summarizeExecutionItems,
+} from './InlineExecutionPanel';
+import {
   DestructiveConfirmDialog,
   type DestructiveTargetItem,
 } from '@/components/modals/DestructiveConfirmDialog';
@@ -65,16 +71,6 @@ const BATCH_STATUS_LABELS: Record<string, string> = {
   'target-missing': '已停止',
   'source-restricted': '分享受限',
   finished: '已完成',
-  abandoned: '已放弃',
-};
-
-const ITEM_STATUS_LABELS: Record<string, string> = {
-  queued: '未提交',
-  'in-flight': '进行中',
-  unknown: '待核验',
-  success: '已处理',
-  failed: '失败',
-  skipped: '已跳过',
   abandoned: '已放弃',
 };
 
@@ -250,6 +246,7 @@ export function TaskQueuePanel({
   const handleRetryItem = (entry: OpsEntry, row: OpsBatchItem) => {
     const itemKey = getItemKey(row);
     if (!itemKey || typeof entry.queue?.retryFailedItem !== 'function') return;
+    if (busyItems.has(`${entry.batch.id}:${itemKey}`)) return;
     try {
       const res = entry.queue.retryFailedItem(entry.batch.id, itemKey);
       setScopeFeedback(
@@ -405,9 +402,9 @@ export function TaskQueuePanel({
   const renderBatchCard = (entry: OpsEntry) => {
     const { batch, queue, bmLabel, kind, displayStatus, busy, retryAt } = entry;
     const items = Array.isArray(batch.items) ? batch.items : [];
-    const doneCount = items.filter(
-      (row) => !['queued', 'in-flight', 'unknown'].includes(row.status)
-    ).length;
+    const rows = items.map((row) => ({ row, category: classifyExecutionItem(row) }));
+    const { counts, doneCount } = summarizeExecutionItems(rows);
+    const visibleCategories = RESULT_CATEGORIES.filter((category) => counts[category] > 0);
     const pct = items.length > 0 ? Math.round((doneCount / items.length) * 100) : 100;
     const unstarted = items.some((row) => row.status === 'queued');
     const unresolved = items.some((row) => row.status === 'unknown');
@@ -480,6 +477,15 @@ export function TaskQueuePanel({
             </span>
             <span>{batch.id.slice(0, 8)}</span>
           </div>
+          {visibleCategories.length > 0 ? (
+            <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11.5px] tabular-nums">
+              {visibleCategories.map((category) => (
+                <span key={category} className={`whitespace-nowrap ${EXECUTION_STATUS[category].tone}`}>
+                  {EXECUTION_STATUS[category].label} {counts[category]}
+                </span>
+              ))}
+            </div>
+          ) : null}
         </div>
 
         {PAUSED_STATUSES.has(displayStatus) || batch.reason ? (
@@ -512,7 +518,8 @@ export function TaskQueuePanel({
 
         {items.length > 0 ? (
           <div className="overflow-hidden rounded-[9px] bg-[var(--apple-bg-base)] ring-1 ring-white/[0.06]">
-            {items.map((row, idx) => {
+            {rows.map(({ row, category }, idx) => {
+              const status = EXECUTION_STATUS[category];
               const itemKey = getItemKey(row);
               const busyKey = `${batch.id}:${itemKey}`;
               const isBusy = busyItems.has(busyKey);
@@ -558,18 +565,8 @@ export function TaskQueuePanel({
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1.5">
-                      <span
-                        className={`text-[11px] font-medium ${
-                          row.status === 'success'
-                            ? 'text-emerald-400'
-                            : row.status === 'failed'
-                              ? 'text-[#ff453a]'
-                              : row.status === 'unknown' || row.status === 'in-flight'
-                                ? 'text-amber-400'
-                                : 'text-[var(--apple-label-secondary)]'
-                        }`}
-                      >
-                        {ITEM_STATUS_LABELS[row.status] ?? row.status}
+                      <span className={`text-[11px] font-medium ${status.tone}`}>
+                        {status.label}
                       </span>
                       {canRecheck ? (
                         <button
@@ -589,8 +586,9 @@ export function TaskQueuePanel({
                           type="button"
                           data-action="retry-item"
                           data-item-key={itemKey}
+                          disabled={isBusy}
                           onClick={() => handleRetryItem(entry, row)}
-                          className="inline-flex h-[22px] items-center gap-1 rounded-[5px] border-0 bg-[#e5e5ea] px-1.5 text-[11px] font-medium text-[#111113] hover:bg-white"
+                          className="inline-flex h-[22px] items-center gap-1 rounded-[5px] border-0 bg-[#e5e5ea] px-1.5 text-[11px] font-medium text-[#111113] hover:bg-white disabled:opacity-45"
                         >
                           <RotateCcw className="size-2.5" />
                           <span>重试</span>

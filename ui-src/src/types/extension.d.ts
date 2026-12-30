@@ -48,12 +48,16 @@ declare module '@ext/session.mjs' {
       context?: unknown,
       opts?: { signal?: AbortSignal; onProgress?: (info: unknown) => void }
     ) => Promise<AdapterExecuteResult<T>>;
-    platformStops?: { current?: () => { code?: string; retryAt?: number } | null };
+    platformStops?: {
+      current?: () => { code?: string; retryAt?: number } | null;
+      observe?: (notify: () => void) => { close(): void };
+    };
   }
 
   export class WorkbenchSession {
     context: SessionContext | null;
     adapter: SessionAdapter | null;
+    adapterForPersonal(): SessionAdapter;
     lastVerifiedAt: number | null;
     constructor(adapterFor: (selection: unknown) => unknown, opts?: unknown);
     verify(selection: unknown, signal?: AbortSignal): Promise<{
@@ -66,6 +70,10 @@ declare module '@ext/session.mjs' {
     }>;
     invalidate(): void;
   }
+}
+
+declare module '@ext/storage-access.mjs' {
+  export function restrictStorageAccess(area: unknown): Promise<boolean>;
 }
 
 declare module '@ext/runtime-config.mjs' {
@@ -120,6 +128,8 @@ declare module '@ext/features/bm-add-ad-account.mjs' {
     accessLevel?: 'full' | 'advertise' | 'view' | null;
     accessLevelLabel?: string;
     irreversibleWarning?: string;
+    listCheckIncomplete?: boolean;
+    listWarning?: string;
     rows?: ReadonlyArray<BmAddAdAccountPlanRow>;
     invalid?: ReadonlyArray<{ rawInput: string; reason: string }>;
     duplicateCount?: number;
@@ -1056,6 +1066,8 @@ declare module '@ext/ui/ops-drawer.mjs' {
     pixelId?: string;
     targetId?: string;
     status: string;
+    subStatus?: 'applied' | 'submitted';
+    pendingApproval?: boolean;
     reason?: string;
     checkedAt?: number;
     shareOutcome?: string;

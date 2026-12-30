@@ -22,15 +22,59 @@ import type {
   TwoStepChallengeInfo,
 } from '@ext/ui/ops-drawer.mjs';
 
-const ITEM_STATUS_LABELS: Record<string, string> = {
-  queued: '未提交',
-  'in-flight': '进行中',
-  unknown: '待核验',
-  success: '已处理',
-  failed: '失败',
-  skipped: '已跳过',
-  abandoned: '已放弃',
-};
+export const EXECUTION_STATUS = {
+  applied: { label: '已生效', tone: 'text-emerald-400' },
+  submitted: { label: '已提交', tone: 'text-sky-400' },
+  skipped: { label: '已跳过', tone: 'text-[var(--apple-label-secondary)]' },
+  unknown: { label: '待核验', tone: 'text-amber-400' },
+  failed: { label: '失败', tone: 'text-[#ff453a]' },
+  queued: { label: '未提交', tone: 'text-[var(--apple-label-secondary)]' },
+  abandoned: { label: '已放弃', tone: 'text-[var(--apple-label-secondary)]' },
+} as const;
+
+type ExecutionCategory = keyof typeof EXECUTION_STATUS;
+export const RESULT_CATEGORIES = ['applied', 'submitted', 'skipped', 'unknown', 'failed'] as const;
+const FILTER_TABS = ['all', ...RESULT_CATEGORIES] as const;
+type FilterTabId = (typeof FILTER_TABS)[number];
+
+export function classifyExecutionItem(row: OpsBatchItem): ExecutionCategory {
+  switch (row.status) {
+    case 'success': {
+      if (row.subStatus === 'submitted') return 'submitted';
+      if (row.subStatus === 'applied') return 'applied';
+      const legacyPendingOutcome =
+        (row.shareOutcome === 'new-pending' || row.shareOutcome === 'merged-pending') &&
+        (row.recheck === true || row.reason !== '已完成');
+      const submitted =
+        row.pendingApproval === true ||
+        legacyPendingOutcome ||
+        /待\s*B?\s*接受|待.*(?:审批|批准)|待平台完整性审核|已提交(?:申请|访问权限申请|移除审批请求)|已邀请，待接受/.test(
+          row.reason || ''
+        );
+      return submitted ? 'submitted' : 'applied';
+    }
+    case 'skipped':
+    case 'failed':
+    case 'queued':
+    case 'abandoned':
+      return row.status;
+    case 'in-flight':
+    case 'unknown':
+    default:
+      return 'unknown';
+  }
+}
+
+export function summarizeExecutionItems(rows: ReadonlyArray<{ category: ExecutionCategory }>) {
+  const counts = { all: rows.length, applied: 0, submitted: 0, skipped: 0, unknown: 0, failed: 0 };
+  let doneCount = 0;
+  for (const { category } of rows) {
+    if (category === 'queued') continue;
+    if (category !== 'abandoned') counts[category]++;
+    if (category !== 'unknown') doneCount++;
+  }
+  return { counts, doneCount };
+}
 
 const BATCH_STATUS_LABELS: Record<string, string> = {
   running: '执行中',
@@ -40,15 +84,6 @@ const BATCH_STATUS_LABELS: Record<string, string> = {
   finished: '执行结束',
   abandoned: '已放弃',
 };
-
-const FILTER_TABS = [
-  { id: 'all', label: '全部' },
-  { id: 'success', label: '成功' },
-  { id: 'failed', label: '失败' },
-  { id: 'unknown', label: '待核验' },
-] as const;
-
-type FilterTabId = (typeof FILTER_TABS)[number]['id'];
 
 const STOPPED_STATUSES = new Set(['paused', 'target-missing', 'source-restricted']);
 
@@ -68,21 +103,6 @@ function formatItemTitle(row: OpsBatchItem, kind: string): string {
     return `${row.pixelId} → ${prefix}${row.targetId}`;
   }
   return getItemKey(row) || '未命名项目';
-}
-
-function matchesFilter(row: OpsBatchItem, filter: FilterTabId): boolean {
-  if (filter === 'all') return true;
-  if (filter === 'success') return row.status === 'success' || row.status === 'skipped';
-  if (filter === 'failed') return row.status === 'failed';
-  if (filter === 'unknown') return row.status === 'unknown';
-  return true;
-}
-
-function itemStatusToneClass(status: string): string {
-  if (status === 'success') return 'text-emerald-400';
-  if (status === 'failed') return 'text-[#ff453a]';
-  if (status === 'unknown' || status === 'in-flight') return 'text-amber-400';
-  return 'text-[var(--apple-label-secondary)]';
 }
 
 function SafeLinkedReason({ text }: { text: string }) {
@@ -150,31 +170,15 @@ export function InlineExecutionPanel({
     return opsQueue.subscribe(sync);
   }, [opsQueue, targetIdsKey, batchIds]);
 
-  const allRows = useMemo(() => {
-    const out: Array<{ entry: OpsEntry; row: OpsBatchItem }> = [];
-    for (const entry of entries) {
-      for (const row of entry.batch?.items ?? []) {
-        out.push({ entry, row });
-      }
-    }
-    return out;
+  const { allRows, counts, doneCount } = useMemo(() => {
+    const allRows = entries.flatMap((entry) =>
+      (entry.batch?.items ?? []).map((row) => ({ entry, row, category: classifyExecutionItem(row) }))
+    );
+    return { allRows, ...summarizeExecutionItems(allRows) };
   }, [entries]);
 
-  const totalCount = allRows.length;
-  const doneCount = allRows.filter(
-    ({ row }) => !['queued', 'in-flight', 'unknown'].includes(row.status)
-  ).length;
-  const successCount = allRows.filter(({ row }) => matchesFilter(row, 'success')).length;
-  const failedCount = allRows.filter(({ row }) => matchesFilter(row, 'failed')).length;
-  const unknownCount = allRows.filter(({ row }) => matchesFilter(row, 'unknown')).length;
+  const totalCount = counts.all;
   const pct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 100;
-
-  const countsByTab: Record<FilterTabId, number> = {
-    all: totalCount,
-    success: successCount,
-    failed: failedCount,
-    unknown: unknownCount,
-  };
 
   const effectiveFallbackLockedIds = useMemo(() => {
     if (localFallbackBatchIds.size === 0) return fallbackLockedBatchIds;
@@ -213,7 +217,7 @@ export function InlineExecutionPanel({
         : '已提交';
 
   const filteredRows = useMemo(
-    () => allRows.filter(({ row }) => matchesFilter(row, activeFilter)),
+    () => activeFilter === 'all' ? allRows : allRows.filter(({ category }) => category === activeFilter),
     [allRows, activeFilter]
   );
 
@@ -243,6 +247,7 @@ export function InlineExecutionPanel({
   const handleRetryItem = (entry: OpsEntry, row: OpsBatchItem) => {
     const itemKey = getItemKey(row);
     if (!itemKey || typeof entry.queue?.retryFailedItem !== 'function') return;
+    if (busyKeys.has(`${entry.batch.id}:${itemKey}`)) return;
     try {
       const res = entry.queue.retryFailedItem(entry.batch.id, itemKey);
       setStatusNotice(
@@ -375,26 +380,26 @@ export function InlineExecutionPanel({
       <div
         role="tablist"
         aria-label="执行结果筛选"
-        className="grid grid-cols-4 rounded-[8px] bg-[rgba(118,118,128,0.24)] p-0.5"
+        className="grid shrink-0 grid-cols-3 gap-0.5 rounded-[8px] bg-[rgba(118,118,128,0.24)] p-0.5"
       >
         {FILTER_TABS.map((tab) => {
-          const selected = activeFilter === tab.id;
+          const selected = activeFilter === tab;
           return (
             <button
-              key={tab.id}
+              key={tab}
               type="button"
               role="tab"
-              data-filter={tab.id}
+              data-filter={tab}
               aria-selected={selected}
-              aria-pressed={selected}
-              onClick={() => setActiveFilter(tab.id)}
-              className={`h-[26px] rounded-[6px] border-0 px-1.5 text-[11.5px] font-medium transition-colors ${
+              onClick={() => setActiveFilter(tab)}
+              className={`inline-flex h-[28px] items-center justify-center gap-1 rounded-[6px] border-0 px-1 text-[12px] font-medium whitespace-nowrap transition-colors ${
                 selected
                   ? 'bg-[#636366] text-white shadow-xs'
                   : 'bg-transparent text-[var(--apple-label-secondary)] hover:text-[var(--apple-label-primary)]'
               }`}
             >
-              {tab.label}（{countsByTab[tab.id]}）
+              <span>{tab === 'all' ? '全部' : EXECUTION_STATUS[tab].label}</span>
+              <span className="text-[11.5px] tabular-nums">{counts[tab]}</span>
             </button>
           );
         })}
@@ -407,11 +412,11 @@ export function InlineExecutionPanel({
             当前筛选条件下暂无记录
           </div>
         ) : (
-          filteredRows.map(({ entry, row }, idx) => {
+          filteredRows.map(({ entry, row, category }, idx) => {
             const itemKey = getItemKey(row);
             const busyId = `${entry.batch.id}:${itemKey}`;
             const isBusy = busyKeys.has(busyId);
-            const statusLabel = ITEM_STATUS_LABELS[row.status] ?? row.status;
+            const status = EXECUTION_STATUS[category];
             const canRecheck =
               typeof entry.queue?.recheckItem === 'function' &&
               Boolean(itemKey) &&
@@ -447,10 +452,8 @@ export function InlineExecutionPanel({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1.5">
-                    <span
-                      className={`text-[11.5px] font-medium ${itemStatusToneClass(row.status)}`}
-                    >
-                      {statusLabel}
+                    <span className={`text-[11.5px] font-medium ${status.tone}`}>
+                      {status.label}
                     </span>
                     {canRecheck ? (
                       <button
@@ -470,8 +473,9 @@ export function InlineExecutionPanel({
                         type="button"
                         data-action="retry-item"
                         data-item-key={itemKey}
+                        disabled={isBusy}
                         onClick={() => handleRetryItem(entry, row)}
-                        className="inline-flex h-[24px] items-center gap-1 rounded-[6px] border-0 bg-[#e5e5ea] px-2 text-[11.5px] font-medium text-[#111113] transition-colors hover:bg-white"
+                        className="inline-flex h-[24px] items-center gap-1 rounded-[6px] border-0 bg-[#e5e5ea] px-2 text-[11.5px] font-medium text-[#111113] transition-colors hover:bg-white disabled:opacity-45"
                       >
                         <RotateCcw className="size-3" />
                         <span>重试</span>

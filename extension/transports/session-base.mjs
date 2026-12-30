@@ -1,5 +1,5 @@
 import { failure } from '../contract-adapter.mjs';
-import { recordDiagnostic } from '../session-diagnostics.mjs';
+import { recordDiagnostic, sanitizeMetaCode } from '../session-diagnostics.mjs';
 import { detectAuthPageIssue } from '../session-provider.mjs';
 
 export const ADS_GRAPH_ORIGIN = 'https://adsmanager-graph.facebook.com';
@@ -15,7 +15,8 @@ export const GLOBAL_STOP_CODES = new Set([
   'RATE_LIMITED'
 ]);
 export const DIAGNOSTIC_META_CODES = new Set([
-  1, 2, 3, 10, 100, 104, 190, 200, 803, 2500, 2635,
+  1, 2, 3, 10, 100, 104, 190, 200, 415, 803, 2500, 2635,
+  1675004, 1675012, 1675030, 1357004, 1357031, 4832002,
   SECURITY_REAUTH_CODE,
   ...RATE_LIMIT_CODES
 ]);
@@ -186,6 +187,16 @@ function createCursorChecker(seenCursors) {
   return () => false;
 }
 
+// URL.parse is unavailable on Chrome 116–125. Don't use a base URL:
+// a relative redirect or next-page link must never acquire a trusted origin.
+export function parseAbsoluteUrl(value) {
+  try {
+    return new URL(value);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Strictly normalize pagination metadata across Graph REST and BizKit GraphQL responses.
  * Corrupt, missing, contradictory, or repeated cursor metadata yields has_next_page: undefined.
@@ -200,7 +211,7 @@ export function normalizePageInfo(
   const isCursorSeen = createCursorChecker(seenCursors);
 
   if (edgePath && container.paging && Object.hasOwn(container.paging, 'next')) {
-    const next = URL.parse(container.paging.next);
+    const next = parseAbsoluteUrl(container.paging.next);
     const after = container.paging.cursors?.after;
     const businesses = next?.searchParams.getAll('business') ?? [];
     if (
@@ -332,19 +343,37 @@ export function pickPriorityMetaError(errors) {
   );
 }
 
-const META_SUMMARY_MAX_LENGTH = 60;
+export function buildMetaErrorDiagnostic(response, operation, stage, error) {
+  const diagnostic = { operation, stage, status: response?.status ?? 0 };
+  const code = sanitizeMetaCode(error?.code) ?? sanitizeMetaCode(error?.error_code);
+  const subcode = sanitizeMetaCode(error?.error_subcode);
+  if (code !== undefined) diagnostic.code = code;
+  if (subcode !== undefined) diagnostic.subcode = subcode;
+  return diagnostic;
+}
+
+export function isDocIdExpiredCode(code) {
+  return code === 1675004 || code === 1675012;
+}
+
+const META_SUMMARY_MAX_LENGTH = 80;
+
+function shortenSummary(text, limit = META_SUMMARY_MAX_LENGTH) {
+  return text.length <= limit ? text : text.slice(0, limit - 1).trimEnd() + '…';
+}
 
 function sanitizeMetaErrorSummary(raw) {
-  if (typeof raw !== 'string') return '';
+  if (typeof raw !== 'string' || raw.length > 4096) return '';
   const cleaned = raw
-    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\\(["'/])/g, '$1')
+    .replace(/\bcookie["']?\s*[:=].*$/gi, ' ')
+    .replace(/(?:\b[a-z][a-z0-9+.-]*:\/{2}|\/\/|\bwww\.|\b[\w.-]+\.[a-z]{2,}\/)[^\s"'<>，。；]+/gi, ' ')
+    .replace(/[^\s"'<>，。；：]+/g, part => /@|%[a-f\d]{2}/i.test(part) ? ' ' : part)
     .replace(/#PWD_BROWSER:\S+/gi, ' ')
-    .replace(/\bEAA[A-Za-z0-9_-]{10,}\b/g, ' ')
-    .replace(/\bBearer\s+[A-Za-z0-9._-]{8,}\b/gi, ' ')
-    .replace(/\b(?:c_user|xs|fb_dtsg|lsd|jazoest|access_token|token|password|secret|authorization|cookie)\s*[:=]\s*[^\s,;'"`]+/gi, ' ')
-    .replace(/\bhttps?:\/\/[^\s"'<>)\]}]+/gi, ' ')
-    .replace(/\bwww\.[^\s"'<>)\]}]+/gi, ' ')
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, ' ')
+    .replace(/\b(?:Bearer|Basic)\s+[^\s,;'"`]+/gi, ' ')
+    .replace(/\b(?:c_user|xs|fb_dtsg|lsd|jazoest|(?:access|refresh)?_?token|password|passwd|secret|authorization|encrypted_context)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s,;]+)/gi, ' ')
+    .replace(/EAA[A-Za-z0-9._~-]+/g, ' ')
     .replace(/\d{6,}/g, ' ')
     .replace(/\(\s*\)|\[\s*\]|\{\s*\}/g, ' ')
     .replace(/\s+/g, ' ')
@@ -354,14 +383,23 @@ function sanitizeMetaErrorSummary(raw) {
   if (!cleaned || !/[A-Za-z0-9\u4e00-\u9fff]/.test(cleaned)) {
     return '';
   }
-  if (cleaned.length <= META_SUMMARY_MAX_LENGTH) {
-    return cleaned;
+  return shortenSummary(cleaned);
+}
+
+function metaErrorSummary(error) {
+  const title = sanitizeMetaErrorSummary(error?.error_user_title);
+  const message = sanitizeMetaErrorSummary(error?.error_user_msg);
+  if (title && message && title !== message) {
+    const available = META_SUMMARY_MAX_LENGTH - 1;
+    const heading = shortenSummary(title, Math.max(Math.floor(available / 2), available - message.length));
+    return shortenSummary(heading + '：' + message);
   }
-  return `${cleaned.slice(0, META_SUMMARY_MAX_LENGTH - 1).trimEnd()}…`;
+  return title || message || sanitizeMetaErrorSummary(error?.summary) ||
+    sanitizeMetaErrorSummary(error?.description_raw) || sanitizeMetaErrorSummary(error?.message);
 }
 
 export function classifyMetaError(response, error, contract = {}, onAuthFailure) {
-  const code = error?.code;
+  const code = error?.code ?? error?.error_code;
   const subcode = error?.error_subcode;
   if (code === SECURITY_REAUTH_CODE || hasReauthChallenge(error)) {
     onAuthFailure?.();
@@ -383,15 +421,18 @@ export function classifyMetaError(response, error, contract = {}, onAuthFailure)
       return withRetryAfter(failure(mapped.code, mapped.message), response);
     }
   }
+  if (code === 415 && subcode === 2859009) {
+    return withRetryAfter(failure('ITEM_FAILED', '目标 BM 要求当前 Facebook 账号先开启双重验证（2FA），请先在商务管理平台完成 2FA 设置后再试（code 415/2859009）'), response);
+  }
   const isPost = contract?.method === 'POST';
   const baseMessage = isPost ? '平台拒绝了该项操作' : '平台拒绝了本次读取';
   const failureCode = isPost ? 'ITEM_FAILED' : 'READ_FAILED';
-  if (Number.isSafeInteger(code)) {
-    const safeSummary = sanitizeMetaErrorSummary(error?.summary) || sanitizeMetaErrorSummary(error?.description_raw);
-    const detail = safeSummary ? `（code ${code}：${safeSummary}）` : `（code ${code}）`;
-    return failure(failureCode, `${baseMessage}${detail}`);
-  }
-  return failure(failureCode, baseMessage);
+  const summary = metaErrorSummary(error);
+  const subcodeText = Number.isSafeInteger(subcode) ? `/${subcode}` : '';
+  const codeTag = Number.isSafeInteger(code) ? `code ${code}${subcodeText}` : '';
+  const version = isDocIdExpiredCode(code) ? '接口版本已更新，' : '';
+  const detail = [version + codeTag, summary].filter(Boolean).join('：');
+  return failure(failureCode, detail ? `${baseMessage}（${detail}）` : baseMessage);
 }
 
 const recordedFailures = new WeakSet();
@@ -663,4 +704,60 @@ export function assertFiveWayAssetIdentity({
       objectId: obs.objectId
     }
   };
+}
+
+const TOKEN_FALLBACK_RETRY_CODES = new Set(['AUTH_MISSING', 'READ_FAILED']);
+
+/**
+ * Resolve a browser-session token from contract.token + fallbackTokens/fallbackToken.
+ * Falls back only on AUTH_MISSING or READ_FAILED; never bypasses login/security/rate-limit stops.
+ */
+export async function resolveSessionToken({
+  sessionProvider,
+  contract,
+  bmId,
+  signal,
+  defaultFallbacks = [],
+  logWarning = null
+} = {}) {
+  const getByKind = kind => {
+    if (kind === 'EAAI') {
+      return sessionProvider.getWebSession({ signal }).then(r => (r.ok ? { ok: true, data: r.data.eaai, tokenKind: 'EAAI' } : r));
+    }
+    if (kind === 'EAAB') {
+      return sessionProvider.getEaabToken({ signal }).then(r => (r.ok ? { ok: true, data: r.data, tokenKind: 'EAAB' } : r));
+    }
+    if (kind === 'EAAG') {
+      return sessionProvider.getEaagToken(isNumericId(bmId) ? bmId : undefined, { signal }).then(r =>
+        (r.ok ? { ok: true, data: r.data, tokenKind: 'EAAG' } : r)
+      );
+    }
+    return Promise.resolve(failure('AUTH_MISSING', '缺少支持的会话令牌类型'));
+  };
+
+  const fallbackList = Array.isArray(contract?.fallbackTokens)
+    ? contract.fallbackTokens
+    : contract?.fallbackToken
+      ? [contract.fallbackToken]
+      : defaultFallbacks;
+
+  const rawKinds = [contract?.token || 'EAAI', ...fallbackList].filter(
+    kind => typeof kind === 'string' && kind.trim().length > 0
+  );
+  const kinds = [];
+  for (const kind of rawKinds) {
+    if (!kinds.includes(kind)) kinds.push(kind);
+  }
+
+  let lastError = failure('AUTH_MISSING', '缺少支持的会话令牌类型');
+  for (let i = 0; i < kinds.length; i += 1) {
+    const res = await getByKind(kinds[i]);
+    if (res.ok) return res;
+    lastError = res;
+    if (!TOKEN_FALLBACK_RETRY_CODES.has(res.code)) return res;
+    if (i < kinds.length - 1) {
+      logWarning?.(contract?.operation || 'resolveToken', { stage: 'token-fallback' });
+    }
+  }
+  return lastError;
 }

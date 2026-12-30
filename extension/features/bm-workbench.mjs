@@ -13,6 +13,15 @@ const PENDING_INVITE_STATUSES = new Set(['PENDING', 'PENDING_INTEGRITY_REVIEW'])
 const isPendingInviteStatus = status => PENDING_INVITE_STATUSES.has(String(status ?? '').trim().toUpperCase());
 const isIntegrityReviewStatus = status => String(status ?? '').trim().toUpperCase() === 'PENDING_INTEGRITY_REVIEW';
 
+function pageAccessStatus(data, bmId) {
+  if (data.accessStatus === 'pending_approval') return 'pending_approval';
+  if (data.accessStatus === 'approved' || data.hasTargetBmAccess === true || data.ownerBusiness?.id === bmId) {
+    return 'approved';
+  }
+  if (data.pendingRequest === true || data.pendingRequest?.status === 'pending_approval') return 'pending_approval';
+  return 'unknown';
+}
+
 const GLOBAL_STOP_CODES = new Set([
   'AUTH_MISSING',
   'AUTH_EXPIRED',
@@ -1431,6 +1440,7 @@ export function createBmWorkbench({
         if (res.data?.outcome === 'pending_integrity_review' || isIntegrityReviewStatus(res.data?.roleRequestStatus)) {
           return {
             kind: 'success',
+            submitted: true,
             reason: '已提交邀请，待平台完整性审核（须采取行动）'
           };
         }
@@ -1489,12 +1499,14 @@ export function createBmWorkbench({
               if (isIntegrityReviewStatus(inviteMatch.roleRequestStatus)) {
                 return {
                   kind: 'success',
+                  submitted: true,
                   reason: `已提交邀请，待平台完整性审核（须采取行动 · ${BM_INVITE_ROLE_LABELS[expectedRole] || expectedRole}）`,
                   checked: true
                 };
               }
               return {
                 kind: 'success',
+                submitted: true,
                 reason: `已邀请，待接受（${BM_INVITE_ROLE_LABELS[expectedRole] || expectedRole}）`,
                 checked: true
               };
@@ -1809,6 +1821,7 @@ export function createBmWorkbench({
         ) {
           return {
             kind: 'success',
+            submitted: true,
             reason: '已提交移除审批请求，待另一位管理员批准',
             checked: true
           };
@@ -2953,7 +2966,7 @@ export function createBmWorkbench({
 
         const outcome = res.data?.outcome;
         if (outcome === 'pending_approval') {
-          return { kind: 'success', reason: '已提交申请，待原主页方审批' };
+          return { kind: 'success', submitted: true, reason: '已提交申请，待原主页方审批' };
         }
         if ((!isRequest && outcome === 'claimed') || (isRequest && outcome === 'approved')) {
           return {
@@ -3005,14 +3018,11 @@ export function createBmWorkbench({
         }
 
         if (item.mode === 'request') {
-          if (data.accessStatus === 'pending_approval') {
-            return { kind: 'success', reason: '已提交申请，待原主页方审批', checked: true };
+          const accessStatus = pageAccessStatus(data, execCtx.bmId);
+          if (accessStatus === 'pending_approval') {
+            return { kind: 'success', submitted: true, reason: '已提交申请，待原主页方审批', checked: true };
           }
-          if (
-            data.ownerBusiness?.id === execCtx.bmId ||
-            data.accessStatus === 'approved' ||
-            data.hasTargetBmAccess === true
-          ) {
+          if (accessStatus === 'approved') {
             return {
               kind: 'success',
               reason: `申请访问权限已自动获批并回查确认（内部 Page ID ${item.pageInternalId}）`,
@@ -3068,7 +3078,7 @@ export function createBmWorkbench({
             return { kind: 'unknown', confirmedNotApplied: false };
           }
           const applied = item.mode === 'request'
-            ? (data.accessStatus === 'pending_approval' || data.accessStatus === 'approved' || data.ownerBusiness?.id === execCtx.bmId || data.hasTargetBmAccess === true)
+            ? pageAccessStatus(data, execCtx.bmId) !== 'unknown'
             : (data.ownerBusiness?.id === execCtx.bmId);
           return applied ? { kind: 'success' } : { kind: 'unknown', confirmedNotApplied: true };
         },

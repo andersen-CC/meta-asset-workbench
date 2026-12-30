@@ -477,13 +477,12 @@ export function PixelManagementView({
       aria-label="像素管理"
       className="flex h-full min-h-0 flex-col overflow-hidden bg-[var(--apple-bg-base)]"
     >
-      {/* Single-line unified 52px macOS Window Toolbar */}
       <header
         role="toolbar"
         aria-label="像素操作工具栏"
-        className="apple-material-toolbar flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-white/[0.08] px-4"
+        className="apple-material-toolbar flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-white/[0.08] px-4 py-2"
       >
-        <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
           <h1 className="shrink-0 text-[15px] font-semibold tracking-tight text-[var(--apple-label-primary)]">
             像素管理
           </h1>
@@ -515,7 +514,7 @@ export function PixelManagementView({
             </button>
           </div>
 
-          <div className="flex items-center gap-0.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-0.5">
             <Button
               id="pixel-action-share"
               type="button"
@@ -564,8 +563,8 @@ export function PixelManagementView({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
-          <div className="relative w-[156px] shrink-0">
+        <div className="ml-auto flex min-w-0 max-w-full items-center gap-2">
+          <div className="relative w-[156px] min-w-0">
             <Search
               className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-[var(--apple-label-secondary)]"
               aria-hidden="true"

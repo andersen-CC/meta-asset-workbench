@@ -88,7 +88,7 @@ export function openShareWorkbench({adapter,context,sessionSignal,...options}) {
     if (row.sentAt == null) return {kind:'success',checked:true,recheck:result.state !== 'granted',
       reason:result.state === 'missing' ? result.reason+' · 未提交，可重新核对' : result.reason};
     if (result.state === 'granted') return {kind:'success',reason:'已完成',checked:true};
-    if (result.state === 'pending') return {kind:'success',reason:result.reason,checked:true,recheck:true};
+    if (result.state === 'pending') return {kind:'success',submitted:true,reason:result.reason,checked:true,recheck:true};
     return {kind:'unknown',reason:'A 端暂无法核验 · '+result.reason,checked:true,recheck:true};
   }
   async function refreshBeforeSubmit(row) {

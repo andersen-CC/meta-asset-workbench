@@ -29,6 +29,7 @@ export default defineConfig({
     },
   },
   build: {
+    target: 'chrome116',
     outDir: '../extension/ui-dist',
     emptyOutDir: true,
     minify: true,

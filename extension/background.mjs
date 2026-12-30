@@ -1,5 +1,6 @@
 import { createWorkbenchLauncher } from './open-workbench.mjs';
 import { registerMetaNetRules } from './net-rules.mjs';
+import { registerCommentHide } from './comment-hide.mjs';
 
 const openWorkbench = createWorkbenchLauncher(chrome);
 const syncNetRules = () => registerMetaNetRules(chrome).catch(() => {});
@@ -11,3 +12,5 @@ chrome.runtime?.onStartup?.addListener(() => { syncNetRules(); });
 chrome.action.onClicked.addListener((tab) => {
   openWorkbench(tab).catch((error) => console.error('工作台打开失败', error));
 });
+
+registerCommentHide(chrome);

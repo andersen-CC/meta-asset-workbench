@@ -126,6 +126,7 @@ export function createBmGraphMemberTransport({
     if (!gate.ok) return gate;
 
     const res = await callBizGraphql({
+      routePath: '/latest/settings/business_users',
       friendlyName: contract.graphql.friendlyName,
       docId: contract.graphql.docId,
       variables: {
@@ -240,23 +241,20 @@ export function createBmGraphMemberTransport({
       });
     }
 
-    const preGate = await verifyScopeAndGate({ operation: 'inviteBmMember', input, context, signal, beforeSend, bound });
-    if (!preGate.ok) return preGate;
-
     const graphTokenContract = {
       ...contract,
       token: contract?.token || 'EAAI',
-      fallbackTokens: Array.isArray(contract?.fallbackTokens) ? contract.fallbackTokens : []
+      fallbackTokens: Array.isArray(contract?.fallbackTokens) ? contract.fallbackTokens : ['EAAB']
     };
     const tokenRes = await resolveToken(graphTokenContract, bmId, signal);
     if (!tokenRes.ok) return tokenRes;
 
-    const res = await callWebGraph({
+    const sendInvite = token => callWebGraph({
       apiVersion: contract.apiVersion || 'v25.0',
       path: [bmId, 'business_users'],
       method: 'POST',
-      params: { email, role },
-      token: tokenRes.data,
+      params: { email, role, locale: 'en_US' },
+      token,
       signal,
       contract,
       onAuthFailure,
@@ -266,6 +264,17 @@ export function createBmGraphMemberTransport({
       beforeSend,
       bound
     });
+    let res = await sendInvite(tokenRes.data);
+    if (
+      !res.ok && res.serverConfirmedNotApplied !== false && !signal?.aborted && tokenRes.tokenKind === 'EAAI' &&
+      graphTokenContract.fallbackTokens.includes('EAAB') &&
+      res.code !== 'SECURITY_CHALLENGE' && res.code !== 'RATE_LIMITED' &&
+      (res.code === 'AUTH_EXPIRED' || [100, 190, 200, 10].includes(res.diagnostic?.code))
+    ) {
+      const fallback = await resolveToken({ ...graphTokenContract, token: 'EAAB', fallbackTokens: [] }, bmId, signal);
+      if (fallback.ok) res = await sendInvite(fallback.data);
+      else if (!['AUTH_MISSING', 'READ_FAILED'].includes(fallback.code)) return fallback;
+    }
     if (!res.ok) return res;
 
     if (isNumericId(res.data?.id)) {
@@ -299,6 +308,7 @@ export function createBmGraphMemberTransport({
 
     if (contract.strategy === 'graphql') {
       const res = await callBizGraphql({
+        routePath: '/latest/settings/business_users',
         friendlyName: contract.graphql?.friendlyName,
         docId: contract.graphql?.docId,
         variables: { businessRoleRequestID: inviteId },
@@ -339,7 +349,7 @@ export function createBmGraphMemberTransport({
     const graphTokenContract = {
       ...contract,
       token: contract?.token || 'EAAB',
-      fallbackTokens: Array.isArray(contract?.fallbackTokens) ? contract.fallbackTokens : []
+      fallbackTokens: Array.isArray(contract?.fallbackTokens) ? contract.fallbackTokens : ['EAAI']
     };
     const tokenRes = await resolveToken(graphTokenContract, bmId, signal);
     if (!tokenRes.ok) return tokenRes;

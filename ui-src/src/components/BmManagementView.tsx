@@ -467,14 +467,12 @@ export function BmManagementView({
       aria-label="BM 管理"
       className="flex h-full min-h-0 flex-col overflow-hidden bg-[var(--apple-bg-base)]"
     >
-      {/* Single-line unified 52px macOS Window Toolbar */}
       <header
         role="toolbar"
         aria-label="BM 操作工具栏"
-        className="apple-material-toolbar flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-white/[0.08] px-4"
+        className="apple-material-toolbar flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-white/[0.08] px-4 py-2"
       >
-        {/* Leading + Center anchored to left -> 0px horizontal shift */}
-        <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
           <h1 className="shrink-0 text-[15px] font-semibold tracking-tight text-[var(--apple-label-primary)]">
             BM 管理
           </h1>
@@ -508,7 +506,7 @@ export function BmManagementView({
           </div>
 
           {/* Borderless macOS toolbar action buttons */}
-          <div className="flex items-center gap-0.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-0.5">
             <Button
               id="bm-action-connect"
               type="button"
@@ -558,9 +556,8 @@ export function BmManagementView({
           </div>
         </div>
 
-        {/* Trailing: Borderless fixed-width search + soft prominent Update split button + Inspector toggle */}
-        <div className="flex shrink-0 items-center gap-2">
-          <div className="relative w-[156px] shrink-0">
+        <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">
+          <div className="relative w-[156px] min-w-0">
             <Search
               className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-[var(--apple-label-secondary)]"
               aria-hidden="true"

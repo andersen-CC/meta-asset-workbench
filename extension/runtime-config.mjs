@@ -1,5 +1,6 @@
 import {failure} from './contract-adapter.mjs';
 import {createGraphTransport} from './graph-transport.mjs';
+import {restrictStorageAccess} from './storage-access.mjs';
 
 export const CONNECTION_KEY = 'pixel.workbench.graph.v1';
 export const ENVIRONMENT_KEY = 'pixel.workbench.environment.v1';
@@ -46,7 +47,9 @@ function connectionInfo({graphBaseUrl, accountId, bmId, role}) {
 export async function setGraphConnection(settings, {storageArea = chrome.storage.local} = {}) {
   const connection = validateConnection(settings);
   if (!connection.ok) return connection;
-  await storageArea.setAccessLevel({accessLevel:'TRUSTED_CONTEXTS'});
+  if (!await restrictStorageAccess(storageArea)) {
+    return failure('CONFIG_UNAVAILABLE', '浏览器无法限制本地存储访问，未保存 Graph 授权。请更新浏览器内核。');
+  }
   await storageArea.set({[CONNECTION_KEY]:connection.data});
   return connectionInfo(connection.data);
 }

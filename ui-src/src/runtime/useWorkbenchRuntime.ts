@@ -15,6 +15,7 @@ import {
   readExtensionJSON,
   recordDiagnostic,
   resolveDiagnosticsChannel,
+  restrictStorageAccess,
   type LoadedFeatureModule,
 } from '@/lib/ext-bridge';
 import type { SessionContext } from '@ext/session.mjs';
@@ -340,6 +341,18 @@ export function useWorkbenchRuntime(opts?: {
       });
 
       if (result.ok && result.context) {
+        // Personal scope also observes account-wide stops, including when the Page view is closed.
+        if (currentMode === 'live') {
+          const accountId = result.context.accountId;
+          const stops = session.adapterForPersonal().platformStops;
+          const pause = () => {
+            const { chrome } = globalThis as { chrome?: { runtime?: { sendMessage?: (msg: object) => Promise<unknown> } } };
+            void chrome?.runtime?.sendMessage?.({ type: 'comment-hide', action: 'pause', accountId })?.catch(() => {});
+          };
+          const observer = stops?.observe?.(pause);
+          if (stops?.current?.()) pause();
+          lifecycle.signal.addEventListener('abort', () => observer?.close(), { once: true });
+        }
         const bmCount = result.context.businesses?.length ?? 0;
         const nextCounts: LoadedAssetCounts = {
           ...INITIAL_LOADED_COUNTS,
@@ -469,7 +482,11 @@ export function useWorkbenchRuntime(opts?: {
       try {
         const storageEnv = ensureRuntimeStorage();
         storageAreaRef.current = storageEnv.storageArea;
-        await storageEnv.storageArea.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+        const restricted = await restrictStorageAccess(storageEnv.storageArea);
+        if (disposed) return;
+        if (!restricted) {
+          toast.warning('当前内核无法保护本地凭证，已停用新密码和 Graph 授权的保存。建议更新浏览器内核。');
+        }
 
         const features = await loadWorkbenchFeatures();
         if (disposed) return;

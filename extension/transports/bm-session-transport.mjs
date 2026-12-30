@@ -7,14 +7,15 @@ import { createBmGraphMemberTransport } from './bm-graph-member-transport.mjs';
 import {
   ADS_GRAPH_ORIGIN,
   BIZ_GRAPHQL_URL,
-  DIAGNOSTIC_META_CODES,
   GLOBAL_STOP_CODES,
   SECURITY_REAUTH_CODE,
   assertFiveWayAssetIdentity,
+  buildMetaErrorDiagnostic,
   classifyMetaError,
   detectAuthPageIssue,
   hasReauthChallenge,
   httpStop,
+  isDocIdExpiredCode,
   isFailureRecorded,
   isNumericId,
   isServerConfirmedNotApplied,
@@ -22,7 +23,8 @@ import {
   normalizePageInfo,
   normalizeTransportFailure,
   parseJsonBody,
-  pickPriorityMetaError
+  pickPriorityMetaError,
+  resolveSessionToken
 } from './session-base.mjs';
 
 export const BIZ_ORIGIN = 'https://business.facebook.com';
@@ -742,7 +744,13 @@ function extractInvitationEvidence(text) {
  * Create the BM domain browser-session transport.
  * All handlers catch internal errors and normalize failures via normalizeTransportFailure.
  */
-export function createBmSessionTransport({ sessionProvider, fetchImpl = globalThis.fetch, now = Date.now, challengeVault = null } = {}) {
+export function createBmSessionTransport({
+  sessionProvider,
+  fetchImpl = globalThis.fetch,
+  now = Date.now,
+  challengeVault = null,
+  docIdSelfHealer = null
+} = {}) {
   if (!sessionProvider) throw new Error('sessionProvider is required');
 
   let bizReqSeq = 0;
@@ -770,19 +778,7 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
 
   async function readMetaJsonResponse(response, contract, operation, onAuthFailure, challengeMeta = null) {
     function report(stage, issue, error) {
-      const diagnostic = { operation, stage, status: response?.status ?? 0 };
-      const code = error?.code;
-      const subcode = error?.error_subcode;
-      const pair = Number.isSafeInteger(code) && Number.isSafeInteger(subcode) && `${code}.${subcode}`;
-      if (
-        Number.isSafeInteger(code) &&
-        (DIAGNOSTIC_META_CODES.has(code) || contract?.errors?.[code] || (pair && contract?.errors?.[pair]))
-      ) {
-        diagnostic.code = code;
-        if ((code === 190 && subcode === 459) || (pair && contract?.errors?.[pair])) {
-          diagnostic.subcode = subcode;
-        }
-      }
+      const diagnostic = buildMetaErrorDiagnostic(response, operation, stage, error);
       logLiveWarning(operation, {
         ...diagnostic,
         channel: 'browser-session',
@@ -799,7 +795,6 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
     }
 
     const stop = httpStop(response, onAuthFailure);
-    if (stop) return report('http', stop);
 
     const uncertain = () => (contract?.method === 'POST' || contract?.method === 'DELETE')
       ? failure('RESULT_UNKNOWN', '提交结果待核验')
@@ -809,6 +804,7 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
     try {
       text = await response.text();
     } catch {
+      if (stop) return report('http', stop);
       return report('invalid-response', uncertain());
     }
 
@@ -816,6 +812,7 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
     try {
       body = parseJsonBody(text);
     } catch {
+      if (stop) return report('http', stop);
       const authPageIssue = detectAuthPageIssue(response, text);
       if (authPageIssue) {
         if (authPageIssue.code !== 'RATE_LIMITED') onAuthFailure?.();
@@ -838,21 +835,21 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
         return err;
       });
 
-    if (rawErrors.length === 0 && (body?.error_code === SECURITY_REAUTH_CODE || hasReauthChallenge(body))) {
-      rawErrors.push({
-        code: body?.error_code ?? SECURITY_REAUTH_CODE,
-        challenge_type:
-          body?.challenge_type ?? body?.description?.challenge_type ?? body?.error_data?.challenge_type,
-        ...(body?.description !== undefined ? { description: body.description } : {}),
-        ...(body?.description_raw !== undefined ? { description_raw: body.description_raw } : {}),
-        ...(body?.error_data !== undefined ? { error_data: body.error_data } : {}),
-        ...(body?.extensions !== undefined ? { extensions: body.extensions } : {})
-      });
+    if (!rawErrors.length && ((Number.isSafeInteger(body?.error_code) && body.error_code !== 0) || hasReauthChallenge(body))) {
+      rawErrors.push({ ...body, code: body.error_code ?? SECURITY_REAUTH_CODE });
     }
 
     const priorityError = pickPriorityMetaError(rawErrors);
+    if (stop && operation === 'inviteBmMember' && (body?.id || !isServerConfirmedNotApplied(body))) {
+      stop.serverConfirmedNotApplied = false;
+    }
+    if (stop && (stop.code === 'RATE_LIMITED' || !priorityError)) {
+      return report('http', stop, priorityError);
+    }
     if (priorityError) {
-      const classified = classifyMetaError(response, priorityError, contract, onAuthFailure);
+      // A 401 may carry a security challenge. httpStop already invalidated the account.
+      const classified = classifyMetaError(response, priorityError, contract, stop ? null : onAuthFailure);
+      if (stop && classified.code !== 'SECURITY_CHALLENGE') return report('http', stop, priorityError);
       if (
         classified.code === 'SECURITY_CHALLENGE' &&
         (priorityError.code === SECURITY_REAUTH_CODE || hasReauthChallenge(priorityError)) &&
@@ -877,6 +874,9 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
           }
         }
       }
+      if (isDocIdExpiredCode(priorityError.code) || operation === 'inviteBmMember') {
+        classified.serverConfirmedNotApplied = !body.id && isServerConfirmedNotApplied(body);
+      }
       return report('response', classified, priorityError);
     }
     if (!response.ok) return report('http', uncertain());
@@ -893,33 +893,14 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
   }
 
   async function resolveToken(contract, bmId, signal) {
-    const getByKind = kind => {
-      if (kind === 'EAAI') {
-        return sessionProvider.getWebSession({ signal }).then(r => (r.ok ? { ok: true, data: r.data.eaai } : r));
-      }
-      if (kind === 'EAAB') return sessionProvider.getEaabToken({ signal });
-      if (kind === 'EAAG') return sessionProvider.getEaagToken(isNumericId(bmId) ? bmId : undefined, { signal });
-      return Promise.resolve(failure('AUTH_MISSING', '缺少支持的会话令牌类型'));
-    };
-
-    const kinds = [
-      contract?.token || 'EAAI',
-      ...(Array.isArray(contract?.fallbackTokens)
-        ? contract.fallbackTokens
-        : contract?.fallbackToken ? [contract.fallbackToken] : ['EAAB'])
-    ].filter(Boolean);
-
-    const seen = new Set();
-    let lastError = failure('AUTH_MISSING', '缺少支持的会话令牌类型');
-    for (const kind of kinds) {
-      if (seen.has(kind)) continue;
-      seen.add(kind);
-      const res = await getByKind(kind);
-      if (res.ok) return res;
-      lastError = res;
-      if (res.code !== 'AUTH_MISSING') return res;
-    }
-    return lastError;
+    return resolveSessionToken({
+      sessionProvider,
+      contract,
+      bmId,
+      signal,
+      defaultFallbacks: ['EAAB'],
+      logWarning: logLiveWarning
+    });
   }
 
   async function verifyScopeAndGate({ operation, input, context, signal, beforeSend, bound }) {
@@ -1050,22 +1031,12 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
     body.set('jazoest', computeJazoest(dtsg.fbDtsg));
   }
 
-  async function callBizGraphql({
-    friendlyName,
-    docId,
-    variables,
-    bmId,
-    cometReq = '1',
-    crn,
-    signal,
-    contract,
-    onAuthFailure,
-    operation,
-    input,
-    context,
-    beforeSend,
-    bound
-  }) {
+  async function callBizGraphql(args) {
+    const {
+      friendlyName, docId, variables, bmId, cometReq = '1', crn, input,
+      queryKey = null, routePath = '/latest/settings/pages', isHealRetry = false,
+      signal, contract, onAuthFailure, operation, context, beforeSend, bound
+    } = args;
     const cleanName = cleanString(friendlyName);
     const cleanDoc = cleanString(docId);
     if (!cleanName || !isNumericId(cleanDoc)) {
@@ -1099,12 +1070,31 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
       body
     });
     if (signal?.aborted) return failure('IDENTITY_UNVERIFIED', '操作环境已切换');
-    return readMetaJsonResponse(response, contract, operation, onAuthFailure, {
+    const res = await readMetaJsonResponse(response, contract, operation, onAuthFailure, {
       bound,
       context,
       actorId: gate.accountId,
       bmId
     });
+    if (
+      !res.ok && !isHealRetry && docIdSelfHealer && !signal?.aborted &&
+      isDocIdExpiredCode(res.diagnostic?.code) && res.serverConfirmedNotApplied &&
+      !GLOBAL_STOP_CODES.has(res.code)
+    ) {
+      let healed;
+      try {
+        healed = await docIdSelfHealer.healOperation({
+          operation, friendlyName: cleanName, queryKey, origin: BIZ_ORIGIN, routePath,
+          rev: dtsgRes.data.rev || undefined, signal
+        });
+      } catch {
+        return res;
+      }
+      if (healed?.ok && isNumericId(healed.data?.docId) && healed.data.docId !== cleanDoc) {
+        return callBizGraphql({ ...args, docId: healed.data.docId, isHealRetry: true });
+      }
+    }
+    return res;
   }
 
   async function callBizTypeahead({
@@ -1436,6 +1426,8 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
       let firstRes;
       try {
         firstRes = await callBizGraphql({
+          routePath: '/latest/settings/business_users',
+          queryKey: contract?.graphql ? null : 'pagination',
           friendlyName: initialQuery?.friendlyName,
           docId: initialQuery?.docId,
           variables: buildPeoplePaginationVars(bmId, 10, null),
@@ -1567,6 +1559,8 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
         let pageRes;
         try {
           pageRes = await callBizGraphql({
+            routePath: '/latest/settings/business_users',
+            queryKey: contract?.graphqlQueries?.pagination ? 'pagination' : null,
             friendlyName: paginationQuery.friendlyName,
             docId: paginationQuery.docId,
             variables: buildPeoplePaginationVars(bmId, 10, cursor),
@@ -2317,6 +2311,8 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
       const reviewQuery = contract?.graphqlQueries?.sensitiveActionReview;
       if (reviewQuery) {
         const reviewRes = await callBizGraphql({
+          routePath: '/latest/settings/business_users',
+          queryKey: 'sensitiveActionReview',
           friendlyName: reviewQuery.friendlyName,
           docId: reviewQuery.docId,
           variables: {
@@ -2349,6 +2345,8 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
             return failure('CONTRACT_UNCONFIGURED', '契约缺少有效的审批移除 GraphQL 配置');
           }
           const approvalRes = await callBizGraphql({
+            routePath: '/latest/settings/business_users',
+            queryKey: 'approvalReview',
             friendlyName: approvalQuery.friendlyName,
             docId: approvalQuery.docId,
             variables: {
@@ -2414,6 +2412,7 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
       }
 
       const res = await callBizGraphql({
+        routePath: '/latest/settings/business_users',
         friendlyName: contract.graphql?.friendlyName,
         docId: contract.graphql?.docId,
         variables: {
@@ -2499,6 +2498,7 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
 
     if (contract.strategy === 'graphql') {
       const res = await callBizGraphql({
+        routePath: '/latest/settings/ad_accounts',
         friendlyName: contract.graphql?.friendlyName,
         docId: contract.graphql?.docId,
         variables: { adAccountID: adAccountId, businessID: bmId },
@@ -2569,6 +2569,25 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
       };
     }
     return undefined;
+  }
+
+  function normalizePageAccess(page, bmId) {
+    const statuses = [
+      page.access_status, page.request_status, page.business_page_access_status,
+      page.pending_access_request?.status
+    ].map(value => cleanString(value).toUpperCase());
+    const approved = toNumericString(page.ownerBusiness?.id) === bmId ||
+      page.is_accessible_by_business === true || page.has_access === true ||
+      statuses.some(status => ['APPROVED', 'GRANTED', 'ACTIVE', 'HAS_ACCESS'].includes(status));
+    const pendingRequest = !approved && (page.pending_access_request === true ||
+      statuses.some(status => ['PENDING', 'PENDING_APPROVAL', 'REQUESTED'].includes(status)));
+    const denied = page.is_accessible_by_business === false || page.has_access === false ||
+      statuses.some(status => ['DENIED', 'REJECTED', 'NO_ACCESS'].includes(status));
+    return {
+      accessStatus: approved ? 'approved' : pendingRequest ? 'pending_approval' : null,
+      hasTargetBmAccess: approved ? true : pendingRequest || denied ? false : null,
+      pendingRequest
+    };
   }
 
   function verifyEchoedPageAndBm(payload, { pageInternalId, bmId, bmKeys = [] }) {
@@ -2681,6 +2700,7 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
           name: cleanString(page.name),
           url: cleanString(page.url),
           ownerBusiness: formatOwnerBusiness(page.ownerBusiness),
+          ...normalizePageAccess(page, bmId),
           permissionToClaim: cleanString(page.permission_to_claim_to_business) || null,
           businessObjectAssetTypeVariant: variant,
           variant,
@@ -2739,7 +2759,7 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
     if (!gate.ok) return gate;
 
     // Hop 1: legacy pages typeahead ajax
-    const hop1Res = await callBizTypeahead({
+    const lookupPages = excludeOwned => callBizTypeahead({
       path: BIZ_PAGES_TYPEAHEAD_PATH,
       bmId,
       params: {
@@ -2747,7 +2767,7 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
         existing_ids: '',
         max_results: '15',
         business_id: bmId,
-        exclude_owned_pages: 'true',
+        exclude_owned_pages: excludeOwned,
         include_delegate_pages: 'true'
       },
       dtsg: dtsgRes.data,
@@ -2760,8 +2780,16 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
       beforeSend,
       bound
     });
+    let excludeOwned = 'true';
+    let hop1Res = await lookupPages(excludeOwned);
     if (!hop1Res.ok) return hop1Res;
-
+    const entries = hop1Res.data?.payload?.entries;
+    if (Array.isArray(entries) && entries.length === 0) {
+      // Keep the two typeaheads in sync when the first search filtered out an owned page.
+      excludeOwned = 'false';
+      hop1Res = await lookupPages(excludeOwned);
+      if (!hop1Res.ok) return hop1Res;
+    }
     const hop1Entries = hop1Res.data?.payload?.entries;
     if (!Array.isArray(hop1Entries) || hop1Entries.length === 0) {
       return normalizeTransportFailure({
@@ -2795,7 +2823,7 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
         viewer: gate.accountId,
         enable_profile_plus: 'true',
         get_delegate_page_id: 'true',
-        exclude_owned_pages: 'true',
+        exclude_owned_pages: excludeOwned,
         max_results: '15',
         include_delegate_pages: 'true'
       },
@@ -2988,6 +3016,7 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
         name: cleanString(page.name),
         url: cleanString(page.url),
         ownerBusiness: formatOwnerBusiness(page.ownerBusiness),
+        ...normalizePageAccess(page, bmId),
         permissionToClaim: cleanString(page.permission_to_claim_to_business) || null,
         businessObjectAssetTypeVariant: variant,
         variant,
@@ -3288,7 +3317,7 @@ export function createBmSessionTransport({ sessionProvider, fetchImpl = globalTh
       };
       const onAuthFailure = () => {
         clearSelfBusinessUsersCache();
-        sessionProvider.invalidate?.(bound.accountId, context?.bmId);
+        sessionProvider.invalidate?.(bound.accountId);
       };
       const args = { input, context, contract, signal, beforeSend, onProgress, onAuthFailure, bound };
 

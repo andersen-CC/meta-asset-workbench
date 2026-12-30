@@ -100,7 +100,7 @@
 | 查询像素人员/伙伴/允许账户（单 BM 视角） | Graph `GET adsmanager-graph.facebook.com/v16.0/{pixelId}?fields=assigned_users.limit(100).business({bmId}){account_id,name},assigned_partners.limit(100).business({bmId}){...},permissible_ad_accounts.limit(100).business({bmId}){...}` | `EAAB` | ［静态］`.business({bmId})` 修饰符必需；缺修饰符在非 owner 视角下返回空数组 |
 | BM 数据集资产表与 `P1 ↔ OBJ1` 互证 | BizKit `BizKitSettingsBusinessAssetsListPaginationQuery`（**本项目现网 `28742733598710547`**）+ `BizKitSettingsAssetStatusBannerQuery`（`27883096114632444`）+ 反向单查 `28567553616195545` | `session`（`fb_dtsg`/`lsd`/`jazoest` + `__bid`） | ［现网基线］`primary_container_id === P1` 强制五项互证；v2 提示新构建 `assetFilters.ad_account_statuses` 带 7 项状态枚举（`ACTIVE`, `DISABLED`, `IN_GRACE_PERIOD`, `PENDING_CLOSURE`, `PENDING_RISK_REVIEW`, `PENDING_SETTLEMENT`, `UNSETTLED`），避免漏查高风险资产 |
 | 像素跨 BM 分享写入 | BizKit `BizKitSettingsAddPartnerToAssetMutation`（主 `27839253259098711`，`tab: EVENTS_DATASET_AND_PIXEL`；备 `9104467643012543`，`tab: EVENTS_DATASET`） | `session` + `assetID={OBJ1}` + 4 项 `taskIDs` | ［现网基线］前置硬拦截 `sourceBmId === targetBmId`；`results` 不含 `FAILURE` 且 `is_final !== false` |
-| 像素分配给广告账户 | Graph `POST graph.facebook.com/v25.0/{pixelId}/shared_accounts`（form: `business`, `account_id`） | `EAAB` | ［现网基线］写前幂等校验 + 写后回查 `shared_accounts` |
+| 像素分配给广告账户（`assignPixel`） | Graph `POST adsmanager-graph.facebook.com/v16.0/{pixelId}/shared_accounts`（表单字段 `business`、`account_id`） | `EAAB` | ［现网基线］写前幂等校验 + 写后回查 `shared_accounts` |
 | B 端待接收与直接接收 | 读：BizKit `28742733598710547` + `28652392467728708`；写：Graph `POST /{agreementId}`（`request_status=APPROVE`） | 读 `session` / 写 `EAAB` | ［现网基线］V2.1 插件内直接接收并回查逐像素权限 |
 
 ### 4.2 BM 管理域（Business Manager）
@@ -124,7 +124,7 @@
 | 能力 | 现网基线 | 演进边界说明 |
 | --- | --- | --- |
 | 个人主页列表 | Graph `GET /v18.0/me/accounts`（`EAAI` 回退 `EAAB`） | ［现网基线］已在 Graph |
-| 投放资格核验 | `www` GraphQL `AccountQualityUserPagesWrapper_UserPageQuery` + `AccountQualityBusinessAdvertisingIssuesQuery` | ［现网基线］仅 GraphQL 可用 |
+| 投放资格核验（`readPageAdsEligibility`） | `business.facebook.com/api/graphql/` 上的 `AccountQualityUserPagesWrapper_UserPageQuery` 和 `AccountQualityBusinessAdvertisingIssuesQuery` | ［现网基线］仅 GraphQL 可用 |
 | 管理员名册读取 | `GET /settings` `ssr-preload` | ［现网基线］无 `doc_id` 腐烂风险 |
 | 个人批量授权 / 撤销 / 移除管理员 / 移除合作 BM | `www` GraphQL（`CometProfileSwitchMutation` + `#PWD_BROWSER:5` `ProfilePlusMarkReauthedMutation` + `ProfilePlus*Mutation`） | ［现网基线］Graph `POST/DELETE /{pageId}/assigned_users`（v18 增 / v19 删，`EAAB`）仅适用于部分 BM 托管主页，纯个人 ProfilePlus 易报 `code 10/200`，列为 Tier 2 仅按需实测评估，不替代 ProfilePlus 主链 |
 
@@ -132,13 +132,13 @@
 
 - **4 项统一契约**：`readTwoStepChallenge`、`listTwoStepMethods`、`sendTwoStepCode`、`validateTwoStepCode`（仅存在于 `RelayModern` GraphQL，[ADR-0007 Wave 9B](adr/0007-page-dual-id-and-2fa-fail-closed-boundary.md#L20-L29)）。
 - **合规边界**：`encrypted_context` 与 6–8 位人工手填验证码仅限纯内存 Vault（TTL 5 分钟、按 `accountId + revision` 隔离、错 3 次硬熔断）；仅 `PASSKEY`、CAPTCHA、Checkpoint（`190/459`）、无码渠道或锁定时 fail-closed 降级 Meta 原生页。
-- **当前已知需补齐缺口（板块一待落地）**：
-  1. 6 处漏接 `res.challenge` 的写/回查链路：`bm_connect`、`bm_invite`、`bm_remove_member`、`bm_remove_ad_account`、`bm_add_page` 回查（[bm-workbench.mjs](../extension/features/bm-workbench.mjs#L2641-L2648)）、`bm-add-ad-account.mjs`、`page-admin-removal.mjs`、`page_auth` 回查；
-  2. 内存挑战 5 分钟 TTL 过期或重开标签页后，需支持在插件内「重新获取验证码」而不是直接退回原生链接。
+- BM、Page 和 Pixel（[meta-session-transport.mjs](../extension/meta-session-transport.mjs)）传输层均已接入 `challengeVault`。重验挑战注册成功后，`res.challenge` 仅返回 `challengeId` 等元数据，`encrypted_context` 留在内存中。
 
 ---
 
 ## 5. 全量 44 项契约迁移分级总表（[ADR-0009](adr/0009-anti-docid-rot-and-in-extension-closure.md) 第 1 层基线）
+
+[docid-self-heal.mjs](../extension/transports/docid-self-heal.mjs) 已通过 `docIdSelfHealer` 接入传输层。GraphQL 返回 `1675004` 或 `1675012` 时，仅在取得不同的纯数字 `doc_id` 后重试一次。
 
 | 分级 | 数量 | 操作清单 | 决策结论 |
 | --- | --- | --- | --- |

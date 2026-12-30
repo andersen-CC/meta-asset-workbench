@@ -12,7 +12,7 @@ import { CONNECTION_KEY, createRuntimeTransport } from './runtime-config.mjs';
 import { recordDiagnostic } from './session-diagnostics.mjs';
 import { createSessionProvider } from './session-provider.mjs';
 import { createBmSessionTransport } from './transports/bm-session-transport.mjs';
-import { readContractOverrides } from './transports/docid-self-heal.mjs';
+import { createDocIdSelfHealer, readContractOverrides } from './transports/docid-self-heal.mjs';
 import { createPageSessionTransport } from './transports/page-session-transport.mjs';
 import {
   createTwoStepChallengeVault,
@@ -120,6 +120,12 @@ export async function createEnvironment({
         }
       })
     : null;
+  let sessionAdapter = null;
+  const docIdSelfHealer = canUseSessionChannel ? createDocIdSelfHealer({
+    sessionAdapter: { setOverrides: overrides => sessionAdapter?.setOverrides(overrides) },
+    storageArea, fetchImpl, ...(now ? { now } : {})
+  }) : null;
+  const sessionOptions = { sessionProvider, fetchImpl, challengeVault: twoStepVault, docIdSelfHealer };
   const twoStepTransport = canUseSessionChannel
     ? createTwoStepVerificationTransport({
         sessionProvider,
@@ -128,10 +134,10 @@ export async function createEnvironment({
         ...(now ? { now } : {})
       })
     : null;
-  const metaSessionTransport = canUseSessionChannel ? createMetaSessionTransport({ sessionProvider, fetchImpl, ...(now ? { now } : {}) }) : null;
-  const bmSessionTransport = canUseSessionChannel ? createBmSessionTransport({ sessionProvider, fetchImpl, challengeVault: twoStepVault }) : null;
-  const pageSessionTransport = canUseSessionChannel ? createPageSessionTransport({ sessionProvider, fetchImpl, challengeVault: twoStepVault }) : null;
-  const sessionAdapter = canUseSessionChannel ? new ContractTransportAdapter({
+  const metaSessionTransport = canUseSessionChannel ? createMetaSessionTransport({ ...sessionOptions, ...(now ? { now } : {}) }) : null;
+  const bmSessionTransport = canUseSessionChannel ? createBmSessionTransport(sessionOptions) : null;
+  const pageSessionTransport = canUseSessionChannel ? createPageSessionTransport(sessionOptions) : null;
+  sessionAdapter = canUseSessionChannel ? new ContractTransportAdapter({
     mode: 'live',
     reads: { version: sessionContracts.version, operations: sessionContracts.reads },
     writes: { version: sessionContracts.version, operations: sessionContracts.writes },
@@ -179,9 +185,9 @@ export async function createEnvironment({
             sessionAdapter.setOverrides(overridesRes.data.overrides);
             await ensureMetaNetRules();
             active = sessionAdapter;
-            return sessionAdapter.execute(operation, input, context, options);
+          } else {
+            active = officialAdapter;
           }
-          active = officialAdapter;
         }
         return active.execute(operation, input, context, options);
       }

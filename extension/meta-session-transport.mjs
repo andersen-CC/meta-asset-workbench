@@ -1,27 +1,31 @@
-import { failure } from './contract-adapter.mjs';
+import { RETIRED_DOC_IDS, failure } from './contract-adapter.mjs';
 import { ensureMetaNetRules } from './net-rules.mjs';
 import { publicAcknowledgment, validatePublicInput } from './public-graph.mjs';
 import { logLiveWarning, recordDiagnostic } from './session-diagnostics.mjs';
 import { computeJazoest } from './session-provider.mjs';
 import { runWithConcurrency } from './task-scheduler.mjs';
 import { createPixelAcceptTransport } from './transports/pixel-accept-transport.mjs';
+import { extractTwoStepChallengePayload } from './transports/two-step-verification.mjs';
 import {
   ADS_GRAPH_ORIGIN,
   BIZ_GRAPHQL_URL,
-  DIAGNOSTIC_META_CODES,
   GLOBAL_STOP_CODES as globalStops,
-  RATE_LIMIT_CODES as rateLimitCodes,
   SECURITY_REAUTH_CODE,
+  buildMetaErrorDiagnostic,
   classifyMetaError,
   detectAuthPageIssue,
   hasReauthChallenge,
   httpStop,
+  isDocIdExpiredCode,
   isFailureRecorded,
   isNumericId as numericId,
+  isServerConfirmedNotApplied,
   normalizePageInfo,
   normalizeTransportFailure,
+  parseAbsoluteUrl,
   parseJsonBody,
-  pickPriorityMetaError
+  pickPriorityMetaError,
+  resolveSessionToken
 } from './transports/session-base.mjs';
 
 const accountStatusReasons = new Map([
@@ -36,16 +40,9 @@ const accountStatusReasons = new Map([
   [202, '广告账户存在临时限制']
 ]);
 
-async function readBusinessResponse(response, contract, operation, onAuthFailure) {
+async function readBusinessResponse(response, contract, operation, onAuthFailure, challengeMeta = null) {
   function report(stage, issue, error) {
-    const diagnostic = { operation, stage, status: response.status };
-    const code = error?.code;
-    const subcode = error?.error_subcode;
-    const pair = Number.isSafeInteger(code) && Number.isSafeInteger(subcode) && `${code}.${subcode}`;
-    if (Number.isSafeInteger(code) && (DIAGNOSTIC_META_CODES.has(code) || contract.errors?.[code] || (pair && contract.errors?.[pair]))) {
-      diagnostic.code = code;
-      if ((code === 190 && subcode === 459) || (pair && contract.errors?.[pair])) diagnostic.subcode = subcode;
-    }
+    const diagnostic = buildMetaErrorDiagnostic(response, operation, stage, error);
     logLiveWarning(operation, {
       ...diagnostic,
       channel: 'browser-session',
@@ -83,16 +80,42 @@ async function readBusinessResponse(response, contract, operation, onAuthFailure
     body?.error,
     ...(Array.isArray(body?.errors) ? body.errors : []),
     ...(Array.isArray(body?.data?.errors) ? body.data.errors : [])
-  ].filter(Boolean);
+  ].filter(Boolean).map(error => {
+    if (Number.isSafeInteger(error)) return { code: error };
+    return error.code === undefined && error.error_code !== undefined
+      ? { ...error, code: error.error_code }
+      : error;
+  });
   if (errors.length === 0 && (body?.error_code === SECURITY_REAUTH_CODE || hasReauthChallenge(body))) {
-    errors.push({
-      code: body?.error_code ?? SECURITY_REAUTH_CODE,
-      challenge_type: body?.challenge_type ?? body?.error_data?.challenge_type
-    });
+    errors.push({ ...body, code: body.error_code ?? SECURITY_REAUTH_CODE });
   }
   const error = pickPriorityMetaError(errors);
   if (error) {
-    const result = report('response', classifyMetaError(response, error, contract, onAuthFailure), error);
+    const classified = classifyMetaError(response, error, contract, onAuthFailure);
+    const challengeVault = challengeMeta?.challengeVault;
+    if (classified.code === 'SECURITY_CHALLENGE' &&
+        (error.code === SECURITY_REAUTH_CODE || hasReauthChallenge(error)) &&
+        challengeVault && challengeMeta.accountId) {
+      const extracted = extractTwoStepChallengePayload(error, body);
+      if (extracted?.encryptedContext) {
+        const { accountId, revision, bmId } = challengeMeta;
+        const registered = challengeVault.registerChallenge({
+          accountId, revision,
+          scopeId: bmId ?? 'ACCOUNT',
+          origin: 'biz',
+          actorId: accountId,
+          bmId: numericId(bmId) ? bmId : null,
+          encryptedContext: extracted.encryptedContext,
+          sensitiveAction: extracted.sensitiveAction,
+          serverConfirmedNotApplied: isServerConfirmedNotApplied(body)
+        });
+        if (registered) classified.challenge = registered;
+      }
+    }
+    if (isDocIdExpiredCode(error.code)) {
+      classified.serverConfirmedNotApplied = isServerConfirmedNotApplied(body);
+    }
+    const result = report('response', classified, error);
     if (operation === 'readShareEvidence' && error.code === 100 && typeof error.message === 'string' &&
         /\b(?:nonexisting|nonexistent|unknown) field\b/i.test(error.message) && /\bpermitted_tasks\b/.test(error.message)) {
       result.unavailablePermissionField = true;
@@ -100,8 +123,10 @@ async function readBusinessResponse(response, contract, operation, onAuthFailure
     return result;
   }
   if (!response.ok) return report('http', uncertain());
-  if (body?.extensions?.is_final === false && (contract?.method === 'POST' || contract?.method === 'DELETE') && operation === 'sharePixel') {
-    return report('non-final', failure('RESULT_UNKNOWN', '响应未达到终态，提交结果待核验'));
+  if (body?.extensions?.is_final === false) {
+    return report('non-final', contract.method === 'POST' || contract.method === 'DELETE'
+      ? failure('RESULT_UNKNOWN', '响应未达到终态，提交结果待核验')
+      : failure('READ_FAILED', '响应分片未完整，请重试'));
   }
   return { ok: true, data: body };
 }
@@ -260,7 +285,9 @@ export function buildBizGraphqlRequest({ friendlyName, docId, query, variables, 
   };
 }
 
-export function createMetaSessionTransport({ sessionProvider, fetchImpl = globalThis.fetch, now = Date.now } = {}) {
+export function createMetaSessionTransport({
+  sessionProvider, fetchImpl = globalThis.fetch, now = Date.now, challengeVault = null, docIdSelfHealer = null
+} = {}) {
   if (!sessionProvider) throw new Error('sessionProvider is required');
   // A caller can reuse its cancellation signal for parallel operations. Each
   // dispatch therefore binds its own signal to the identity it verified.
@@ -318,37 +345,16 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
   async function identityError(signal) {
     const bound = requestIdentities.get(signal);
     const current = await sessionProvider.getCurrentUserId();
-    if (signal.aborted || !bound || current !== bound.accountId || revision() !== bound.revision ||
+    if (!bound || current !== bound.accountId || revision() !== bound.revision ||
         bound.attempt !== verificationAttempt) {
-      return failure('IDENTITY_UNVERIFIED', '操作期间登录身份已变更，请重新核验');
+      return { ...failure('IDENTITY_UNVERIFIED', '操作期间登录身份已变更，请重新核验'), stage: 'identity-changed' };
     }
+    if (signal.aborted) return { ...failure('IDENTITY_UNVERIFIED', '操作已取消'), stage: 'aborted' };
     return null;
   }
 
   async function resolveToken(contract, bmId, signal) {
-    const getByKind = kind => {
-      if (kind === 'EAAI') return sessionProvider.getWebSession({ signal }).then(r => r.ok ? { ok: true, data: r.data.eaai } : r);
-      if (kind === 'EAAB') return sessionProvider.getEaabToken({ signal });
-      if (kind === 'EAAG') return sessionProvider.getEaagToken(bmId, { signal });
-      return Promise.resolve(failure('AUTH_MISSING', '缺少支持的会话令牌类型'));
-    };
-    const kinds = [
-      contract.token,
-      ...(Array.isArray(contract.fallbackTokens)
-        ? contract.fallbackTokens
-        : contract.fallbackToken ? [contract.fallbackToken] : [])
-    ].filter(Boolean);
-    let lastError = failure('AUTH_MISSING', '缺少支持的会话令牌类型');
-    for (let i = 0; i < kinds.length; i++) {
-      const res = await getByKind(kinds[i]);
-      if (res.ok) return res;
-      lastError = res;
-      if (res.code !== 'AUTH_MISSING') return res;
-      if (i < kinds.length - 1) {
-        logLiveWarning(contract.operation || 'resolveToken', { stage: 'token-fallback' });
-      }
-    }
-    return lastError;
+    return resolveSessionToken({ sessionProvider, contract, bmId, signal, logWarning: logLiveWarning });
   }
 
   async function callAdsGraph({ apiVersion, path, method = 'GET', params = {}, token, signal, contract, onAuthFailure, operation = contract.operation, edgeParentId }) {
@@ -384,10 +390,10 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
     if (stop) return stop;
     const response = await fetchImpl(url, init);
     if (signal?.aborted) return failure('IDENTITY_UNVERIFIED', '操作环境已切换');
-    const result = await readBusinessResponse(response, contract, operation, onAuthFailure);
+    const result = await readBusinessResponse(response, contract, operation, onAuthFailure, requestIdentities.get(signal));
     if (!result.ok || !edgeParentId) return result;
     // An edge body normally has no parent id. Bind it to the final response path and cursor.
-    const finalUrl = URL.parse(response.url);
+    const finalUrl = parseAbsoluteUrl(response.url);
     const finalParentId = finalUrl?.pathname.split('/').at(-2);
     if (!finalUrl || finalUrl.origin !== url.origin || finalUrl.pathname !== url.pathname ||
         finalParentId !== edgeParentId ||
@@ -399,7 +405,11 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
     return { ...result, edgeParentId: finalParentId };
   }
 
-  async function callBizGraphql({ friendlyName, docId, query, variables, bmId, crn, signal, contract, onAuthFailure, operation = contract.operation }) {
+  async function callBizGraphql({
+    friendlyName, docId, query, variables, bmId, crn, signal, contract, onAuthFailure,
+    operation = contract.operation, queryKey = null,
+    routePath = '/latest/settings/events_dataset_and_pixel', isHealRetry = false
+  }) {
     if (!cleanBizValue(friendlyName)) {
       return failure('CONTRACT_UNCONFIGURED', '缺少 GraphQL 操作标识');
     }
@@ -440,7 +450,30 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
       body: built.data.body
     });
     if (signal?.aborted) return failure('IDENTITY_UNVERIFIED', '操作环境已切换');
-    return readBusinessResponse(response, contract, operation, onAuthFailure);
+    const res = await readBusinessResponse(response, contract, operation, onAuthFailure, requestIdentities.get(signal));
+    if (!res.ok && !isHealRetry && docIdSelfHealer && !signal.aborted &&
+        !globalStops.has(res.code) && isDocIdExpiredCode(res.diagnostic?.code) &&
+        res.serverConfirmedNotApplied === true) {
+      let healed;
+      try {
+        healed = await docIdSelfHealer.healOperation({
+          // Subquery diagnostic names (e.g. sharePixel.assets) are not contract keys.
+          operation: contract.operation ?? operation,
+          friendlyName, queryKey, origin: 'https://business.facebook.com',
+          routePath, rev: dtsgRes.data?.rev, signal
+        });
+      } catch {
+        return res;
+      }
+      const nextDocId = healed?.ok && healed.data?.docId;
+      if (!signal.aborted && numericId(nextDocId) && nextDocId !== docId && !RETIRED_DOC_IDS.has(nextDocId)) {
+        return callBizGraphql({
+          friendlyName, docId: nextDocId, query, variables, bmId, crn, signal, contract, onAuthFailure,
+          operation, queryKey, routePath, isHealRetry: true
+        });
+      }
+    }
+    return res;
   }
 
   async function fetchVisibleBusinesses({ apiVersion, token, signal, contract, onAuthFailure }) {
@@ -535,13 +568,7 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
 
     const tokenTiers = [
       ['EAAI', () => sessionProvider.getWebSession({ signal }).then(r => r.ok ? { ok: true, data: r.data.eaai } : r)],
-      ['EAAB', () => sessionProvider.getEaabToken({ signal })],
-      ['EAAG', () => typeof sessionProvider.getBusinessSettingsSession === 'function'
-        ? sessionProvider.getBusinessSettingsSession({ signal }).then(r =>
-            r.ok
-              ? (r.data.eaag ? { ok: true, data: r.data.eaag } : failure('AUTH_MISSING', '未在商务设置页获取到 EAAG 令牌'))
-              : r)
-        : sessionProvider.getEaagToken(undefined, { signal })]
+      ['EAAB', () => sessionProvider.getEaabToken({ signal })]
     ];
 
     let lastFailure = null;
@@ -1251,23 +1278,18 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
     }
     const parseDiagnostic = {
       operation: 'readShareEvidence.partnersParse',
-      stage: 'incomplete',
+      stage: 'incomplete-scripts',
       scriptsCount: payloads.length,
       hasPolicy: state.policyPassed !== null,
       fullSeen: full.seen,
       partialSeen: partial.seen,
       pendingSeen: pending.seen
     };
-    logLiveWarning('readShareEvidence.partnersParse', {
-      stage: `incomplete:scripts=${parseDiagnostic.scriptsCount}:policy=${parseDiagnostic.hasPolicy ? 1 : 0}:full=${parseDiagnostic.fullSeen ? 1 : 0}:partial=${parseDiagnostic.partialSeen ? 1 : 0}:pending=${parseDiagnostic.pendingSeen ? 1 : 0}`,
+    logLiveWarning(parseDiagnostic.operation, {
+      stage: parseDiagnostic.stage,
       channel: 'browser-session',
       mode: 'live',
-      errorCode: 'READ_FAILED',
-      scriptsCount: parseDiagnostic.scriptsCount,
-      hasPolicy: parseDiagnostic.hasPolicy,
-      fullSeen: parseDiagnostic.fullSeen,
-      partialSeen: parseDiagnostic.partialSeen,
-      pendingSeen: parseDiagnostic.pendingSeen
+      errorCode: 'READ_FAILED'
     });
     return {
       ...failure('READ_FAILED', '伙伴核验 · 伙伴分区信息不完整或存在未读续页，权限待核验'),
@@ -1306,7 +1328,7 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
     const prelimIssue = detectAuthPageIssue(response, '');
     let parsedFinalUrl = null;
     if (response?.url) {
-      parsedFinalUrl = URL.parse(response.url);
+      parsedFinalUrl = parseAbsoluteUrl(response.url);
       if (!parsedFinalUrl || parsedFinalUrl.protocol !== 'https:' || parsedFinalUrl.username || parsedFinalUrl.password) {
         onAuthFailure();
         return failure('IDENTITY_UNVERIFIED', '伙伴页来源无效，请重新核验');
@@ -1602,6 +1624,7 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
       return { ok: false, error: failure('CONTRACT_UNCONFIGURED', '缺少待接受资产提示 GraphQL 契约') };
     }
     const res = await callBizGraphql({
+      queryKey: 'pendingNotice',
       friendlyName: noticeQuery.friendlyName,
       docId: noticeQuery.docId,
       crn: noticeQuery.crn,
@@ -1674,10 +1697,10 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
       return failure('AGREEMENT_UNVERIFIED', '协议核验 · 未找到唯一对应的跨 BM 数据集资产');
     }
     const row = verifiedMatches[0];
-    if (row.relationshipToBusiness !== 'AGENCY') {
+    if (row.relationshipToBusiness !== 'AGENCY' && row.relationshipToBusiness !== 'NONE') {
       return failure('AGREEMENT_UNVERIFIED', '协议核验 · 当前资产非跨 BM 代理接收关系');
     }
-    if (row.viewerPermissionRequestStatus === 'GRANTED') {
+    if (row.relationshipToBusiness === 'AGENCY' && row.viewerPermissionRequestStatus === 'GRANTED') {
       if (!numericId(row.owningBusiness.id) || row.owningBusiness.id === bmId) {
         return failure('AGREEMENT_UNVERIFIED', '协议核验 · 缺少有效的分享方 BM 归属编号');
       }
@@ -1741,7 +1764,8 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
     const verifiedPending = [];
 
     const pendingCandidates = collected.rows.filter(
-      row => row.relationshipToBusiness === 'AGENCY' && row.viewerPermissionRequestStatus !== 'GRANTED'
+      row => row.relationshipToBusiness === 'NONE' ||
+        (row.relationshipToBusiness === 'AGENCY' && row.viewerPermissionRequestStatus !== 'GRANTED')
     );
     let fatalStop = null;
     const pendingOutcomes = await runWithConcurrency(
@@ -1813,9 +1837,20 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
       }
     }
     if (pendingByP1.size > 0) {
-      const ambiguityCandidates = collected.rows.filter(
-        row => !bannerVerifiedObjIds.has(row.objId) && (row.uiId === null || pendingByP1.has(row.uiId))
-      );
+      const ambiguityCandidates = [];
+      for (const row of collected.rows) {
+        if (bannerVerifiedObjIds.has(row.objId) || (row.uiId !== null && !pendingByP1.has(row.uiId))) continue;
+        if (row.relationshipToBusiness === 'OWNER' ||
+            (row.relationshipToBusiness === 'AGENCY' && row.viewerPermissionRequestStatus === 'GRANTED')) {
+          // A known duplicate still blocks the agreement without querying an ineligible asset.
+          if (row.uiId !== null) {
+            ambiguousP1s.add(row.uiId);
+            incomplete = true;
+          }
+          continue;
+        }
+        ambiguityCandidates.push(row);
+      }
       let ambiguityStop = null;
       const ambiguityOutcomes = await runWithConcurrency(
         ambiguityCandidates,
@@ -1902,6 +1937,8 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
       ok: true,
       data: {
         agreementId: resolved.data.agreementId,
+        status: resolved.data.status,
+        ...(resolved.data.statusLabel ? { statusLabel: resolved.data.statusLabel } : {}),
         items: [{
           assetType: 'pixel',
           businessId: resolved.data.pixelId,
@@ -2084,6 +2121,7 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
       let hasConflict = false;
       for (;;) {
         const res = await callBizGraphql({
+          queryKey: 'assetList',
           friendlyName: assetListQuery.friendlyName,
           docId: assetListQuery.docId,
           crn: assetListQuery.crn,
@@ -2222,6 +2260,7 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
     let work;
     const fetchBanner = async () => {
       const res = await callBizGraphql({
+        queryKey: 'statusBanner',
         friendlyName: bannerQuery.friendlyName,
         docId: bannerQuery.docId,
         crn: bannerQuery.crn,
@@ -2583,7 +2622,10 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
       const beforeSend = () => request?.beforeSend?.({ accountId: currentUserId, bmId: input.bmId ?? context.bmId });
       const stop = beforeSend();
       if (stop) return stop;
-      const binding = { accountId: currentUserId, revision: revision(), attempt, beforeSend };
+      const binding = {
+        accountId: currentUserId, revision: revision(), attempt, beforeSend, challengeVault,
+        bmId: context.bmId ?? input.bmId
+      };
       requestIdentities.set(signal, binding);
       if (operation !== 'verifyIdentity') {
         const scopeError = resolveScopeError(operation, input, context, currentUserId);
@@ -2622,7 +2664,11 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
           message: '契约未配置'
         });
       }
+      // Invalidation purges account challenges. Do it once, before registering a new one.
+      let invalidated = false;
       const onAuthFailure = () => {
+        if (invalidated) return;
+        invalidated = true;
         clearSessionCaches();
         sessionProvider.invalidate(currentUserId);
       };
@@ -2631,7 +2677,7 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
       if (changed) {
         return normalizeTransportFailure({
           operation,
-          stage: 'identity-changed',
+          stage: changed.stage,
           method,
           failureResult: changed,
           ...(operation === 'verifyIdentity' ? { identityVerified: false } : {})
@@ -2680,7 +2726,7 @@ export function createMetaSessionTransport({ sessionProvider, fetchImpl = global
       if (changed) {
         return normalizeTransportFailure({
           operation,
-          stage: 'identity-changed',
+          stage: changed.stage,
           method,
           failureResult: changed,
           ...(operation === 'verifyIdentity' ? { identityVerified: false } : {})

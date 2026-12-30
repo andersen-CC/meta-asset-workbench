@@ -90,6 +90,7 @@ export function createBmAdAccountWriteTransport({
         }
       },
       bmId,
+      routePath: '/latest/settings/ad_accounts',
       signal,
       contract,
       onAuthFailure,

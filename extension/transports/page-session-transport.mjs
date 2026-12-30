@@ -7,14 +7,15 @@ import { createPageAdminRemovalTransport } from './page-admin-removal-transport.
 import {
   ADS_GRAPH_ORIGIN,
   BIZ_GRAPHQL_URL,
-  DIAGNOSTIC_META_CODES,
   GLOBAL_STOP_CODES,
   SECURITY_REAUTH_CODE,
   assertFiveWayAssetIdentity,
+  buildMetaErrorDiagnostic,
   classifyMetaError,
   detectAuthPageIssue,
   hasReauthChallenge,
   httpStop,
+  isDocIdExpiredCode,
   isFailureRecorded,
   isNumericId,
   isServerConfirmedNotApplied,
@@ -22,13 +23,15 @@ import {
   normalizePageInfo,
   normalizeTransportFailure,
   parseJsonBody,
-  pickPriorityMetaError
+  pickPriorityMetaError,
+  resolveSessionToken
 } from './session-base.mjs';
 
 export const WWW_ORIGIN = 'https://www.facebook.com';
 export const WWW_GRAPHQL_URL = `${WWW_ORIGIN}/api/graphql/`;
 export const PAGE_PROFILE_ACCESS_URL = `${WWW_ORIGIN}/settings/?tab=profile_access`;
 
+const BIZ_ORIGIN = new URL(BIZ_GRAPHQL_URL).origin;
 const PERSONAL_SCOPE_ID = 'PERSONAL';
 
 function isPlainObject(value) {
@@ -414,7 +417,8 @@ export function createPageSessionTransport({
   sessionProvider,
   fetchImpl = globalThis.fetch,
   encryptPassword = encryptPasswordEnvelope,
-  challengeVault = null
+  challengeVault = null,
+  docIdSelfHealer = null
 } = {}) {
   if (!sessionProvider) throw new Error('sessionProvider is required');
 
@@ -453,19 +457,7 @@ export function createPageSessionTransport({
 
   async function readMetaJsonResponse(response, contract, operation, onAuthFailure, challengeMeta = null) {
     function report(stage, issue, error) {
-      const diagnostic = { operation, stage, status: response?.status ?? 0 };
-      const code = error?.code;
-      const subcode = error?.error_subcode;
-      const pair = Number.isSafeInteger(code) && Number.isSafeInteger(subcode) && `${code}.${subcode}`;
-      if (
-        Number.isSafeInteger(code) &&
-        (DIAGNOSTIC_META_CODES.has(code) || contract?.errors?.[code] || (pair && contract?.errors?.[pair]))
-      ) {
-        diagnostic.code = code;
-        if ((code === 190 && subcode === 459) || (pair && contract?.errors?.[pair])) {
-          diagnostic.subcode = subcode;
-        }
-      }
+      const diagnostic = buildMetaErrorDiagnostic(response, operation, stage, error);
       logLiveWarning(operation, {
         ...diagnostic,
         channel: 'browser-session',
@@ -482,7 +474,6 @@ export function createPageSessionTransport({
     }
 
     const stop = httpStop(response, onAuthFailure);
-    if (stop) return report('http', stop);
 
     const uncertain = () => (contract?.method === 'POST' || contract?.method === 'DELETE')
       ? failure('RESULT_UNKNOWN', '提交结果待核验')
@@ -492,6 +483,7 @@ export function createPageSessionTransport({
     try {
       text = await response.text();
     } catch {
+      if (stop) return report('http', stop);
       return report('invalid-response', uncertain());
     }
 
@@ -499,6 +491,7 @@ export function createPageSessionTransport({
     try {
       body = parseJsonBody(text);
     } catch {
+      if (stop) return report('http', stop);
       const authPageIssue = detectAuthPageIssue(response, text);
       if (authPageIssue) {
         if (authPageIssue.code !== 'RATE_LIMITED') onAuthFailure?.();
@@ -527,10 +520,18 @@ export function createPageSessionTransport({
 
     const nestedReauth = rawErrors.length === 0 ? findNestedReauthError(body) : null;
     if (nestedReauth) rawErrors.push(nestedReauth);
+    if (!rawErrors.length && Number.isSafeInteger(body?.error_code) && body.error_code !== 0) {
+      rawErrors.push({ ...body, code: body.error_code });
+    }
 
     const priorityError = pickPriorityMetaError(rawErrors);
+    if (stop && (stop.code === 'RATE_LIMITED' || !priorityError)) {
+      return report('http', stop, priorityError);
+    }
     if (priorityError) {
-      const classified = classifyMetaError(response, priorityError, contract, onAuthFailure);
+      // A 401 may carry a security challenge. httpStop already invalidated the account.
+      const classified = classifyMetaError(response, priorityError, contract, stop ? null : onAuthFailure);
+      if (stop && classified.code !== 'SECURITY_CHALLENGE') return report('http', stop, priorityError);
       if (
         classified.code === 'SECURITY_CHALLENGE' &&
         (priorityError.code === SECURITY_REAUTH_CODE || hasReauthChallenge(priorityError)) &&
@@ -555,6 +556,9 @@ export function createPageSessionTransport({
           }
         }
       }
+      if (isDocIdExpiredCode(priorityError.code)) {
+        classified.serverConfirmedNotApplied = isServerConfirmedNotApplied(body);
+      }
       return report('response', classified, priorityError);
     }
     if (!response.ok) return report('http', uncertain());
@@ -571,32 +575,13 @@ export function createPageSessionTransport({
   }
 
   async function resolveToken(contract, signal) {
-    const getByKind = kind => {
-      if (kind === 'EAAI') {
-        return sessionProvider.getWebSession({ signal }).then(r => (r.ok ? { ok: true, data: r.data.eaai } : r));
-      }
-      if (kind === 'EAAB') return sessionProvider.getEaabToken({ signal });
-      return Promise.resolve(failure('AUTH_MISSING', '缺少支持的会话令牌类型'));
-    };
-
-    const kinds = [
-      contract?.token || 'EAAI',
-      ...(Array.isArray(contract?.fallbackTokens)
-        ? contract.fallbackTokens
-        : contract?.fallbackToken ? [contract.fallbackToken] : ['EAAB'])
-    ].filter(Boolean);
-
-    const seen = new Set();
-    let lastError = failure('AUTH_MISSING', '缺少支持的会话令牌类型');
-    for (const kind of kinds) {
-      if (seen.has(kind)) continue;
-      seen.add(kind);
-      const res = await getByKind(kind);
-      if (res.ok) return res;
-      lastError = res;
-      if (res.code !== 'AUTH_MISSING') return res;
-    }
-    return lastError;
+    return resolveSessionToken({
+      sessionProvider,
+      contract,
+      signal,
+      defaultFallbacks: ['EAAB'],
+      logWarning: logLiveWarning
+    });
   }
 
   async function verifyScopeAndGate({ signal, beforeSend, bound, context }) {
@@ -669,20 +654,43 @@ export function createPageSessionTransport({
     });
   }
 
-  async function callBizGraphql({
-    friendlyName,
-    docId,
-    variables,
-    bmId,
-    priority,
-    signal,
-    contract,
-    onAuthFailure,
-    operation,
-    context,
-    beforeSend,
-    bound
-  }) {
+  function appendRuntimeFields(body, { hs, rev, spinR, spinB, spinT }) {
+    const fields = { __hs: hs, __rev: rev, __spin_r: spinR, __spin_b: spinB, __spin_t: spinT };
+    for (const [key, value] of Object.entries(fields)) {
+      const field = Number.isSafeInteger(value) ? String(value) : cleanString(value);
+      if (field) body.set(key, field);
+    }
+  }
+
+  async function retryExpiredQuery(res, args, origin, rev, retry) {
+    const { operation, friendlyName, queryKey = null, signal, isHealRetry = false } = args;
+    if (
+      res.ok || isHealRetry || !docIdSelfHealer || signal?.aborted ||
+      !isDocIdExpiredCode(res.diagnostic?.code) || !res.serverConfirmedNotApplied ||
+      GLOBAL_STOP_CODES.has(res.code)
+    ) return res;
+
+    const routePath = args.routePath ?? (origin === WWW_ORIGIN ? '/settings/?tab=profile_access' : '/accountquality/');
+    let healed;
+    try {
+      healed = await docIdSelfHealer.healOperation({
+        operation, friendlyName: cleanString(friendlyName), queryKey, origin, routePath, rev: rev || undefined, signal
+      });
+    } catch {
+      return res;
+    }
+    const docId = healed?.data?.docId;
+    if (!healed?.ok || !isNumericId(docId) || docId === cleanString(args.docId) || RETIRED_DOC_IDS.has(docId)) {
+      return res;
+    }
+    return retry({ ...args, docId, isHealRetry: true });
+  }
+
+  async function callBizGraphql(args) {
+    const {
+      friendlyName, docId, variables, bmId, priority,
+      signal, contract, onAuthFailure, operation, context, beforeSend, bound
+    } = args;
     const cleanName = cleanString(friendlyName);
     const cleanDoc = cleanString(docId);
     if (!cleanName || !isNumericId(cleanDoc) || RETIRED_DOC_IDS.has(cleanDoc)) {
@@ -718,6 +726,7 @@ export function createPageSessionTransport({
     body.set('__comet_req', '1');
     body.set('server_timestamps', 'true');
     if (isNumericId(bmId)) body.set('__bid', bmId);
+    appendRuntimeFields(body, dtsgRes.data);
     body.set('fb_dtsg', validDtsg);
     body.set('lsd', validLsd);
     body.set('jazoest', computeJazoest(validDtsg));
@@ -755,30 +764,21 @@ export function createPageSessionTransport({
       });
     }
     if (signal?.aborted) return failure('IDENTITY_UNVERIFIED', '操作环境已切换');
-    return readMetaJsonResponse(response, contract, operation, onAuthFailure, {
+    const res = await readMetaJsonResponse(response, contract, operation, onAuthFailure, {
       bound,
       context,
       origin: 'biz',
       actorId: gate.accountId,
       bmId
     });
+    return retryExpiredQuery(res, args, BIZ_ORIGIN, dtsgRes.data.rev, callBizGraphql);
   }
 
-  async function callWwwGraphql({
-    friendlyName,
-    docId,
-    variables,
-    av,
-    user,
-    forceRefreshDtsg = false,
-    signal,
-    contract,
-    onAuthFailure,
-    operation,
-    context,
-    beforeSend,
-    bound
-  }) {
+  async function callWwwGraphql(args) {
+    const {
+      friendlyName, docId, variables, av, user, forceRefreshDtsg = false,
+      signal, contract, onAuthFailure, operation, context, beforeSend, bound
+    } = args;
     const cleanName = cleanString(friendlyName);
     const cleanDoc = cleanString(docId);
     if (!cleanName || !isNumericId(cleanDoc) || RETIRED_DOC_IDS.has(cleanDoc)) {
@@ -821,6 +821,7 @@ export function createPageSessionTransport({
     body.set('__req', (++wwwReqSeq).toString(36));
     body.set('__comet_req', '15');
     body.set('server_timestamps', 'true');
+    appendRuntimeFields(body, dtsgRes.data);
     body.set('fb_dtsg', validDtsg);
     body.set('lsd', validLsd);
     body.set('jazoest', computeJazoest(validDtsg));
@@ -843,12 +844,13 @@ export function createPageSessionTransport({
       body
     });
     if (signal?.aborted) return failure('IDENTITY_UNVERIFIED', '操作环境已切换');
-    return readMetaJsonResponse(response, contract, operation, onAuthFailure, {
+    const res = await readMetaJsonResponse(response, contract, operation, onAuthFailure, {
       bound,
       context,
       origin: 'www',
       actorId: actorAv
     });
+    return retryExpiredQuery(res, args, WWW_ORIGIN, dtsgRes.data.rev, callWwwGraphql);
   }
 
   async function handleListPages({ input, context, contract, signal, beforeSend, onProgress, onAuthFailure, bound }) {
@@ -1043,6 +1045,7 @@ export function createPageSessionTransport({
     let userPagesOk = false;
 
     const userRes = await callBizGraphql({
+      queryKey: contract?.graphqlQueries?.userPages ? 'userPages' : null,
       friendlyName: userQuery.friendlyName,
       docId: userQuery.docId,
       variables: { assetOwnerId: gate.accountId },
@@ -1096,6 +1099,7 @@ export function createPageSessionTransport({
           }
           const bmId = queue.shift();
           const bizRes = await callBizGraphql({
+            queryKey: 'businessIssues',
             friendlyName: bizQuery.friendlyName,
             docId: bizQuery.docId,
             variables: { assetOwnerId: bmId, startTime },
@@ -1177,6 +1181,7 @@ export function createPageSessionTransport({
 
     const response = await fetchImpl(targetUrl, {
       method: 'GET',
+      headers: { Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' },
       credentials: 'include',
       cache: 'no-store',
       redirect: 'follow',
@@ -1184,16 +1189,27 @@ export function createPageSessionTransport({
     });
     if (signal?.aborted) return failure('IDENTITY_UNVERIFIED', '操作环境已切换');
 
+    function reportPermissionsFailure(stage, failureResult) {
+      const operation = 'readPageAdminPermissions';
+      return normalizeTransportFailure({
+        operation,
+        stage,
+        status: response.status,
+        failureResult,
+        diagnostic: { operation, stage, status: response.status, redirected: response.redirected === true }
+      });
+    }
+
     const stop = httpStop(response, onAuthFailure);
-    if (stop) return stop;
+    if (stop) return reportPermissionsFailure('http', stop);
 
     if (response?.url && !sameOriginUrl(response.url, WWW_ORIGIN)) {
       const redirectedIssue = detectAuthPageIssue(response, '');
       if (redirectedIssue) {
         if (redirectedIssue.code !== 'RATE_LIMITED') onAuthFailure?.();
-        return redirectedIssue;
+        return reportPermissionsFailure('auth-page', redirectedIssue);
       }
-      return failure('IDENTITY_UNVERIFIED', '会话页面来源不匹配，请重新核验');
+      return reportPermissionsFailure('redirect', failure('IDENTITY_UNVERIFIED', '会话页面来源不匹配，请重新核验'));
     }
 
     const text = await response.text();
@@ -1203,33 +1219,30 @@ export function createPageSessionTransport({
     const authIssue = detectAuthPageIssue(response, text);
     if (authIssue) {
       if (authIssue.code !== 'RATE_LIMITED') onAuthFailure?.();
-      return authIssue;
+      return reportPermissionsFailure('auth-page', authIssue);
     }
     if (!response.ok) {
-      return normalizeTransportFailure({
-        operation: 'readPageAdminPermissions',
-        stage: 'http',
-        status: response.status,
-        code: 'READ_FAILED',
-        message: '读取公共主页管理员权限失败'
-      });
+      return reportPermissionsFailure('http', failure('READ_FAILED', '读取公共主页管理员权限失败'));
     }
 
     const actor = extractPageAdminPermissionsPreload(text);
     if (!actor) {
-      return normalizeTransportFailure({
-        operation: 'readPageAdminPermissions',
-        stage: 'invalid-response',
-        code: 'READ_FAILED',
-        message: '读取公共主页管理员权限失败 · 未能解析服务端预载数据'
-      });
+      const authShell = /<(?:meta|form)\b[^>]*(?:\/login\b|checkpoint|reauth|two_step_verification)/i.test(text);
+      const stage = authShell ? 'auth-page' : response.redirected ? 'redirect' : 'invalid-response';
+      return reportPermissionsFailure(stage, failure('READ_FAILED', '读取公共主页管理员权限失败 · 未能解析服务端预载数据'));
     }
 
+    const actorId = isNumericId(actor.id) ? actor.id : null;
     const profileBusinessId = isNumericId(actor.profile_business_id) ? actor.profile_business_id : null;
     const delegatePage = isPlainObject(actor.delegate_page) ? actor.delegate_page : {};
     const delegatePageId = isNumericId(delegatePage.pageID) ? delegatePage.pageID : null;
+    // Profile+ repeats the internal page ID in profile_business_id and exposes the public ID on the actor.
+    const resolvedProfileId =
+      profileBusinessId && delegatePageId && profileBusinessId === delegatePageId && actorId && actorId !== delegatePageId
+        ? actorId
+        : profileBusinessId;
 
-    if (!profileBusinessId || !delegatePageId) {
+    if (!resolvedProfileId || !delegatePageId) {
       return normalizeTransportFailure({
         operation: 'readPageAdminPermissions',
         stage: 'dual-id-missing',
@@ -1238,7 +1251,7 @@ export function createPageSessionTransport({
       });
     }
 
-    if (input?.profileId && input.profileId !== profileBusinessId) {
+    if (input?.profileId && input.profileId !== resolvedProfileId) {
       return normalizeTransportFailure({
         operation: 'readPageAdminPermissions',
         stage: 'scope-mismatch',
@@ -1246,7 +1259,7 @@ export function createPageSessionTransport({
         message: '读取公共主页管理员权限失败 · 返回的 Profile ID 与目标主页不符'
       });
     }
-    if (input?.pageInternalId && delegatePageId && input.pageInternalId !== delegatePageId) {
+    if (input?.pageInternalId && input.pageInternalId !== delegatePageId) {
       return normalizeTransportFailure({
         operation: 'readPageAdminPermissions',
         stage: 'scope-mismatch',
@@ -1319,9 +1332,9 @@ export function createPageSessionTransport({
     return {
       ok: true,
       data: {
-        actorId: cleanString(actor.id) || null,
-        profileId: profileBusinessId,
-        profile_business_id: profileBusinessId,
+        actorId: actorId || null,
+        profileId: resolvedProfileId,
+        profile_business_id: resolvedProfileId,
         pageInternalId: delegatePageId,
         delegatePageId,
         pageName: cleanString(delegatePage.pageName) || cleanString(actor.name),
@@ -1621,6 +1634,7 @@ export function createPageSessionTransport({
     const reauthStep = contract?.graphqlQueries?.reauthStep;
     if (reauthStep) {
       const stepRes = await callWwwGraphql({
+        queryKey: 'reauthStep',
         friendlyName: reauthStep.friendlyName,
         docId: reauthStep.docId,
         variables: {},
@@ -1946,72 +1960,6 @@ export function createPageSessionTransport({
       method: 'POST',
       code: 'RESULT_UNKNOWN',
       message: '撤销待处理主页授权回执不明确，结果待核验'
-    });
-  }
-
-  async function handleRemovePagePersonalAdmin({ input, context, contract, signal, beforeSend, onAuthFailure, bound }) {
-    const adminUserId = cleanString(input?.adminUserId) || cleanString(input?.userId) || cleanString(input?.id);
-    const profileId = cleanString(input?.profileId);
-    if (!adminUserId || !isNumericId(profileId)) {
-      return failure('INVALID_INPUT', '管理员或主页 Profile ID 无效');
-    }
-
-    const gate = await verifyScopeAndGate({ signal, beforeSend, bound, context });
-    if (!gate.ok) return gate;
-
-    if (adminUserId === gate.accountId) {
-      return normalizeTransportFailure({
-        operation: 'removePagePersonalAdmin',
-        stage: 'self-protected',
-        method: 'POST',
-        code: 'SELF_REMOVAL_BLOCKED',
-        message: '禁止移除当前登录账号自身'
-      });
-    }
-
-    const res = await callWwwGraphql({
-      friendlyName: contract?.graphql?.friendlyName,
-      docId: contract?.graphql?.docId,
-      variables: {
-        input: {
-          profile_id: profileId,
-          admin_user_id: adminUserId
-        }
-      },
-      av: isNumericId(input?.profileId) ? input.profileId : undefined,
-      signal,
-      contract,
-      onAuthFailure,
-      operation: 'removePagePersonalAdmin',
-      context,
-      beforeSend,
-      bound
-    });
-    if (!res.ok) return res;
-
-    const removed =
-      findPayloadField(res.data?.data, 'is_admin_removed') ??
-      findPayloadField(res.data?.data, 'is_removed') ??
-      findPayloadField(res.data?.data, 'removed') ??
-      findPayloadField(res.data?.data, 'success');
-    if (removed === true) {
-      return { ok: true, data: { profileId, adminUserId, removed: true } };
-    }
-    if (removed === false) {
-      return normalizeTransportFailure({
-        operation: 'removePagePersonalAdmin',
-        stage: 'rejected',
-        method: 'POST',
-        code: 'ITEM_FAILED',
-        message: '移除主页个人管理员失败'
-      });
-    }
-    return normalizeTransportFailure({
-      operation: 'removePagePersonalAdmin',
-      stage: 'missing-ack',
-      method: 'POST',
-      code: 'RESULT_UNKNOWN',
-      message: '移除主页个人管理员回执不明确，结果待核验'
     });
   }
 

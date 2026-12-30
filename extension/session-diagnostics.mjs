@@ -36,7 +36,7 @@ function isPlainObject(value) {
 
 function hasSensitivePattern(value) {
   return (
-    /\d{8,}/.test(value) ||
+    /\d{6,}/.test(value) ||
     /(?:^|[_.-])EAA[A-Z0-9]/.test(value) ||
     /(?:cookie|password|passwd|pwd_browser|fb_dtsg|c_user|jazoest|bearer)/i.test(value) ||
     /[@=;:\/\s?#&]/.test(value)
@@ -44,6 +44,7 @@ function hasSensitivePattern(value) {
 }
 
 function sanitizeOperation(value) {
+  if (value === 'reauthPagePassword') return value;
   if (typeof value !== 'string') return undefined;
   if (!/^[a-zA-Z][a-zA-Z0-9._-]{1,63}$/.test(value)) return undefined;
   if (value.includes('..') || value.endsWith('.')) return undefined;
@@ -52,6 +53,7 @@ function sanitizeOperation(value) {
 }
 
 function sanitizeStage(value) {
+  if (value === 'encrypt-password') return value;
   if (typeof value !== 'string') return undefined;
   if (!/^[a-z][a-z0-9._-]{1,63}$/.test(value)) return undefined;
   if (value.includes('..') || value.endsWith('.')) return undefined;
@@ -78,6 +80,10 @@ function sanitizeBoundedInt(value, min, max) {
   if (typeof value !== 'number' || !Number.isSafeInteger(value)) return undefined;
   if (value < min || value > max) return undefined;
   return value;
+}
+
+export function sanitizeMetaCode(value) {
+  return sanitizeBoundedInt(value, -99_999_999, 99_999_999);
 }
 
 function sanitizeBool(value) {
@@ -117,8 +123,8 @@ export function recordDiagnostic(event) {
   hasValidField = assignIfDefined(sanitized, 'errorCode', sanitizeErrorCode(event.errorCode)) || hasValidField;
 
   hasValidField = assignIfDefined(sanitized, 'status', sanitizeBoundedInt(event.status, 0, 599)) || hasValidField;
-  hasValidField = assignIfDefined(sanitized, 'code', sanitizeBoundedInt(event.code, -99_999_999, 99_999_999)) || hasValidField;
-  hasValidField = assignIfDefined(sanitized, 'subcode', sanitizeBoundedInt(event.subcode, -99_999_999, 99_999_999)) || hasValidField;
+  hasValidField = assignIfDefined(sanitized, 'code', sanitizeMetaCode(event.code)) || hasValidField;
+  hasValidField = assignIfDefined(sanitized, 'subcode', sanitizeMetaCode(event.subcode)) || hasValidField;
   hasValidField = assignIfDefined(sanitized, 'durationMs', sanitizeBoundedInt(event.durationMs, 0, 86_400_000)) || hasValidField;
   hasValidField = assignIfDefined(sanitized, 'pageCount', sanitizeBoundedInt(event.pageCount, 0, 1_000_000)) || hasValidField;
   hasValidField = assignIfDefined(sanitized, 'itemCount', sanitizeBoundedInt(event.itemCount, 0, 1_000_000)) || hasValidField;
@@ -168,12 +174,7 @@ export function logLiveWarning(operation, meta = {}) {
     retryAt,
     identityVerified
   } = isPlainObject(meta) ? meta : {};
-  const detail = { stage };
-  if (Number.isInteger(status)) detail.status = status;
-  if (Number.isSafeInteger(code)) detail.code = code;
-  if (Number.isSafeInteger(subcode)) detail.subcode = subcode;
-  console.warn('[MetaWorkbench][Live]', operation, detail);
-  recordDiagnostic({
+  const event = recordDiagnostic({
     operation,
     stage,
     channel,
@@ -187,6 +188,11 @@ export function logLiveWarning(operation, meta = {}) {
     identityVerified,
     ok: false
   });
+  const detail = {};
+  for (const key of ['stage', 'status', 'code', 'subcode']) {
+    assignIfDefined(detail, key, event[key]);
+  }
+  console.warn('[MetaWorkbench][Live]', event.operation, detail);
 }
 
 export function buildSanitizedDiagnosticsSummary(snapshot = {}) {

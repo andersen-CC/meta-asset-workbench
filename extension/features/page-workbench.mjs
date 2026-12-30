@@ -776,18 +776,12 @@ export function createPageWorkbench({
     return Array.isArray(direct) ? direct : [];
   }
 
-  function hasRunningAuthBatch() {
-    return getAuthBatchesSnapshot().some(batch => batch?.status === 'running');
+  function isUnlockedChallengePausedBatch(batch) {
+    return batch?.status === 'paused' && !lockedChallengeBatchIds.has(batch.id) && isBatchSecurityChallengePaused(batch);
   }
 
-  function hasRunningOrChallengePausedAuthBatch() {
-    return getAuthBatchesSnapshot().some(
-      batch =>
-        batch?.status === 'running' ||
-        (batch?.status === 'paused' &&
-          !lockedChallengeBatchIds.has(batch.id) &&
-          isBatchSecurityChallengePaused(batch))
-    );
+  function hasRunningOrChallengePausedAuthBatch(batches = getAuthBatchesSnapshot()) {
+    return batches.some(batch => batch?.status === 'running' || isUnlockedChallengePausedBatch(batch));
   }
 
   function checkActiveIdentityAndPlatform(scope, execCtx) {
@@ -1313,7 +1307,7 @@ export function createPageWorkbench({
             reason: successReason,
             sensitiveSecrets
           });
-          return { kind: 'success', reason: successReason };
+          return { kind: 'success', submitted: true, reason: successReason };
         }
 
         if (inviteSent === false) {
@@ -1380,7 +1374,7 @@ export function createPageWorkbench({
         }
         const matchedInvite = pendingInvites.some(inv => inv?.inviteeId === item.targetUserId);
         if (matchedInvite) {
-          return { kind: 'success', reason: `已邀请，待接受（${PAGE_AUTH_DEFAULT_PERMISSION_LABEL}）`, checked: true };
+          return { kind: 'success', submitted: true, reason: `已邀请，待接受（${PAGE_AUTH_DEFAULT_PERMISSION_LABEL}）`, checked: true };
         }
         if (data.complete !== true) {
           return { kind: 'unknown', reason: '管理员名册分页未完整，结果待核验', checked: true };
@@ -2177,9 +2171,24 @@ export function createPageWorkbench({
         res.code === 'READ_FAILED' &&
         (!res.diagnostic?.stage || ['invalid-response', 'dual-id-missing', 'scope-mismatch'].includes(res.diagnostic.stage)) &&
         numericId(resolved.profileId) &&
-        scope.adapter.availability?.('switchPageProfile')?.ok &&
-        !hasRunningAuthBatch();
+        scope.adapter.availability?.('switchPageProfile')?.ok;
       if (!canAutoSwitchForRoster) return res;
+
+      const batches = getAuthBatchesSnapshot();
+      if (hasRunningOrChallengePausedAuthBatch(batches)) {
+        if (batches.some(isUnlockedChallengePausedBatch)) {
+          return {
+            ok: false,
+            code: 'SECURITY_CHALLENGE',
+            message: '当前存在待完成安全验证（2FA）的主页授权任务，暂不自动切换主页身份，请先完成安全验证后再读取管理员列表'
+          };
+        }
+        return {
+          ok: false,
+          code: 'READ_FAILED',
+          message: '当前有正在执行的主页授权任务，暂不自动切换主页身份，请等待批次结束或暂停后再读取管理员列表'
+        };
+      }
 
       authRuntime.activeReauthedPageKey = null;
       pendingVerifiedPageKeyByBatch.clear();
@@ -2656,7 +2665,10 @@ export function createPageWorkbench({
     confirmPageBulkAuth,
     loadPageAdminRoster,
     cancelPendingPageInvite,
-    removePagePersonalAdmin: adminRemovalController.removePersonalAdmin,
+    async removePagePersonalAdmin(input) {
+      const result = await adminRemovalController.removePersonalAdmin(input);
+      return result.ok && result.pendingApproval ? { ...result, submitted: true } : result;
+    },
     removePagePartnerBm: adminRemovalController.removePartnerBm,
     restorePersonalProfileAfterRoster,
     listAuditLogs,

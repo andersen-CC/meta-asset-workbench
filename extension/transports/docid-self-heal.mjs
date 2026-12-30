@@ -107,6 +107,9 @@ export function validateContractOverridesPayload(raw, { now = Date.now } = {}) {
   if (parsed.version !== undefined && parsed.version !== 1) {
     return failure('INVALID_INPUT', '不支持的契约覆盖配置版本');
   }
+  if (parsed.rev !== undefined && (typeof parsed.rev !== 'string' || !NUMERIC_ID_RE.test(parsed.rev))) {
+    return failure('INVALID_INPUT', '契约覆盖配置 rev 必须为纯数字字符串');
+  }
 
   const rawMap = isPlainObject(parsed.overrides)
     ? parsed.overrides
@@ -116,7 +119,7 @@ export function validateContractOverridesPayload(raw, { now = Date.now } = {}) {
 
   const overrides = {};
   for (const [operation, entry] of Object.entries(rawMap)) {
-    if (operation === 'version' || operation === 'updatedAt') continue;
+    if (operation === 'version' || operation === 'updatedAt' || (rawMap === parsed && operation === 'rev')) continue;
     if (typeof operation !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_]{1,63}$/.test(operation)) {
       return failure('INVALID_INPUT', `契约覆盖包含无效操作名：${String(operation)}`);
     }
@@ -131,6 +134,7 @@ export function validateContractOverridesPayload(raw, { now = Date.now } = {}) {
     data: {
       version: 1,
       updatedAt,
+      ...(parsed.rev !== undefined ? { rev: parsed.rev } : {}),
       overrides
     }
   };
@@ -253,7 +257,8 @@ export function extractDocIdFromBundle(bundleText, friendlyName) {
 
   // Pattern 1: __d("<friendlyName>_facebookRelayOperation", [], (function(...){ e.exports="<docId>" }))
   const relayModuleRe = new RegExp(
-    `__d\\(\\s*["']${escaped}_facebookRelayOperation["']\\s*,[^;]*?\\be\\.exports\\s*=\\s*["'](\\d{6,})["']`,
+    String.raw`__d\(\s*["']${escaped}_facebookRelayOperation["']\s*,\s*\[[^\]]*\]\s*,\s*\(?\s*function\b` +
+    String.raw`(?:(?!__d\()[\s\S]){0,450}?(?<![\w$])[a-zA-Z_$][\w$]*\.exports\s*=\s*["'](\d{6,})["']`,
     'g'
   );
   let match;
@@ -289,6 +294,91 @@ export function extractDocIdFromBundle(bundleText, friendlyName) {
     return failure('CONTRACT_UNCONFIGURED', '静态脚本中存在多个冲突的契约编号');
   }
   return failure('CONTRACT_UNCONFIGURED', '未在静态脚本中找到可用的契约编号');
+}
+
+// Only inspect script sources and resource maps on the route, never unrelated page links.
+function* routeBundleSources(html) {
+  const source = /<script\b[^>]*?\ssrc\s*=\s*["']([^"']+)["']|["']?rsrcMap["']?\s*:\s*\{/gi;
+  for (let match; (match = source.exec(html));) {
+    if (match[1]) {
+      yield match[1];
+      continue;
+    }
+    const tokens = /"(?:\\.|[^"\\])*"|[{}]/g;
+    tokens.lastIndex = source.lastIndex;
+    let depth = 1;
+    for (let token; (token = tokens.exec(html));) {
+      if (token[0] === '{') depth++;
+      else if (token[0] === '}' && --depth === 0) {
+        yield html.slice(source.lastIndex, tokens.lastIndex);
+        source.lastIndex = tokens.lastIndex;
+        break;
+      }
+    }
+  }
+}
+
+function collectBundleUrls(text, route, limit) {
+  const normalized = text.replaceAll('\\/', '/').replace(/\\u0026/gi, '&');
+  const urls = new Set();
+  const script = /https:\/\/static\.xx\.fbcdn\.net\/rsrc\.php\/[^\s"'<>\\?#]+\.js(?:\?[^\s"'<>\\]*)?(?=$|[\s"'<>\\])/g;
+  for (const source of route ? routeBundleSources(normalized) : [normalized]) {
+    for (const [url] of source.matchAll(script)) {
+      if (!new URL(url).pathname.startsWith('/rsrc.php/')) continue;
+      urls.add(url);
+      if (urls.size >= limit) return [...urls];
+    }
+  }
+  return [...urls];
+}
+
+export async function discoverDocIdBundleUrls(options) {
+  const {
+    friendlyName,
+    origin = 'https://business.facebook.com',
+    routePath = '/latest/settings/pages',
+    fetchImpl = globalThis.fetch,
+    signal,
+    maxBundles = 20
+  } = options ?? {};
+  if (!['https://business.facebook.com', 'https://www.facebook.com'].includes(origin) ||
+      typeof routePath !== 'string' || !/^\/(?![\/\\])/.test(routePath) ||
+      typeof friendlyName !== 'string' || !FRIENDLY_NAME_RE.test(friendlyName) ||
+      !Number.isSafeInteger(maxBundles) || maxBundles < 1) {
+    return failure('INVALID_INPUT', '静态脚本查找参数无效');
+  }
+  if (signal?.aborted) return failure('IDENTITY_UNVERIFIED', '操作环境已切换');
+  const authMessage = '目标页面需要登录或安全重验，暂无法自动提取静态脚本';
+  try {
+    const response = await fetchImpl(origin + routePath, {
+      method: 'GET',
+      headers: { Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' },
+      credentials: 'include',
+      cache: 'no-store',
+      redirect: 'follow',
+      signal
+    });
+    if ([401, 403, 429].includes(response.status)) return failure('READ_FAILED', '无法访问静态脚本目录');
+    if (!response.ok) return failure('READ_FAILED', '读取静态脚本目录失败');
+    if (response.url) {
+      const url = new URL(response.url);
+      if (url.origin !== origin ||
+          /^\/(?:login|checkpoint|security\/twofactor|two_step_verification|reauth)(?:\/|$|\?)/i.test(url.pathname)) {
+        return failure('READ_FAILED', authMessage);
+      }
+    }
+    const html = await response.text();
+    if (signal?.aborted) return failure('IDENTITY_UNVERIFIED', '操作环境已切换');
+    const urls = collectBundleUrls(html, true, maxBundles);
+    if (urls.length) return { ok: true, data: urls };
+    if (/<(?:meta|form)\b[^>]*(?:\/login\b|checkpoint|twofactor\/reauth|two_step_verification)/i.test(html)) {
+      return failure('READ_FAILED', authMessage);
+    }
+    return failure('CONTRACT_UNCONFIGURED', '未找到可用的静态脚本地址');
+  } catch {
+    if (signal?.aborted) return failure('IDENTITY_UNVERIFIED', '操作环境已切换');
+    return failure('READ_FAILED', '读取静态脚本目录失败');
+  }
 }
 
 export async function fetchStaticBundleText(bundleUrl, { fetchImpl = globalThis.fetch, signal } = {}) {
@@ -327,10 +417,34 @@ export async function fetchStaticBundleText(bundleUrl, { fetchImpl = globalThis.
   }
 }
 
+// Bundle reads can overlap. Serialize only the read/merge/write so parallel queries keep each other's IDs.
+let pendingUpdate = Promise.resolve();
+function updateOverrides({ storageArea, now, rev, signal }, change) {
+  const update = pendingUpdate.then(async () => {
+    const current = await readContractOverrides({ storageArea });
+    if (!current.ok) return current;
+    if (signal?.aborted) return failure('IDENTITY_UNVERIFIED', '操作环境已切换');
+    const { overrides } = current.data;
+    const { operation, queryKey, docId, friendlyName } = change;
+    const previous = overrides[operation] ?? {};
+    const ref = { docId, friendlyName };
+    overrides[operation] = queryKey
+      ? { ...previous, queries: { ...previous.queries, [queryKey]: ref } }
+      : { ...previous, ...ref };
+    return writeContractOverrides(
+      { version: 1, rev: rev === undefined ? current.data.rev : rev, overrides },
+      { storageArea, now }
+    );
+  });
+  pendingUpdate = update.catch(() => {});
+  return update;
+}
+
 export async function healDocIdFromBundles({
   operation,
   friendlyName,
   queryKey,
+  rev,
   bundleUrls = [],
   storageArea = globalThis.chrome?.storage?.local,
   fetchImpl = globalThis.fetch,
@@ -353,6 +467,7 @@ export async function healDocIdFromBundles({
       return failure('IDENTITY_UNVERIFIED', '操作环境已切换');
     }
     const bundleRes = await fetchStaticBundleText(url, { fetchImpl, signal });
+    if (signal?.aborted) return failure('IDENTITY_UNVERIFIED', '操作环境已切换');
     if (!bundleRes.ok) continue;
     const extracted = extractDocIdFromBundle(bundleRes.data, friendlyName);
     if (extracted.ok) {
@@ -373,30 +488,9 @@ export async function healDocIdFromBundles({
     return failure('CONTRACT_UNCONFIGURED', '未能从静态脚本中解析出有效的契约编号');
   }
 
-  const currentRes = await readContractOverrides({ storageArea });
-  if (!currentRes.ok) return currentRes;
-
-  const nextOverrides = { ...currentRes.data.overrides };
-  const prevOp = isPlainObject(nextOverrides[operation]) ? nextOverrides[operation] : {};
-  if (queryKey) {
-    nextOverrides[operation] = {
-      ...prevOp,
-      queries: {
-        ...(isPlainObject(prevOp.queries) ? prevOp.queries : {}),
-        [queryKey]: { docId: resolvedDocId, friendlyName }
-      }
-    };
-  } else {
-    nextOverrides[operation] = {
-      ...prevOp,
-      docId: resolvedDocId,
-      friendlyName
-    };
-  }
-
-  const writeRes = await writeContractOverrides(
-    { version: 1, overrides: nextOverrides },
-    { storageArea, now }
+  const writeRes = await updateOverrides(
+    { storageArea, now, rev, signal },
+    { operation, queryKey, docId: resolvedDocId, friendlyName }
   );
   if (!writeRes.ok) return writeRes;
 
@@ -418,6 +512,39 @@ export async function healDocIdFromBundles({
       overrides: writeRes.data
     }
   };
+}
+
+export function createDocIdSelfHealer({
+  sessionAdapter = null,
+  storageArea = globalThis.chrome?.storage?.local,
+  fetchImpl = globalThis.fetch,
+  now = Date.now
+} = {}) {
+  const inflight = new Map();
+
+  async function healOperation(options) {
+    const { operation, friendlyName, queryKey, origin, routePath, rev, signal } = options ?? {};
+    if (signal?.aborted) return failure('IDENTITY_UNVERIFIED', '操作环境已切换');
+    if (typeof operation !== 'string' || !operation.trim() || (queryKey && typeof queryKey !== 'string')) {
+      return failure('INVALID_INPUT', '契约操作名或查询键无效');
+    }
+    const key = `${operation}:${queryKey || ''}`;
+    if (inflight.has(key)) return inflight.get(key);
+    const task = (async () => {
+      const urls = await discoverDocIdBundleUrls({ friendlyName, origin, routePath, fetchImpl, signal });
+      if (!urls.ok) return urls;
+      const healed = await healDocIdFromBundles({
+        operation, friendlyName, queryKey, rev, signal, bundleUrls: urls.data, storageArea, fetchImpl, now
+      });
+      if (!healed.ok) return healed;
+      sessionAdapter?.setOverrides?.(healed.data.overrides.overrides);
+      return { ok: true, data: { ...healed.data, queryKey } };
+    })().catch(() => failure('READ_FAILED', '契约自愈失败')).finally(() => inflight.delete(key));
+    inflight.set(key, task);
+    return task;
+  }
+
+  return { healOperation };
 }
 
 export async function executeWithDocIdSelfHeal({

@@ -1,5 +1,6 @@
 import { failure } from '../contract-adapter.mjs';
 import { isNumericId } from './session-base.mjs';
+import { restrictStorageAccess } from '../storage-access.mjs';
 
 export const META_LOGIN_PUBKEY_URL = 'https://www.facebook.com/login/';
 export const REMEMBERED_PASSWORD_KEY_PREFIX = 'page.auth.remembered-password.v1.';
@@ -708,8 +709,8 @@ export function createRememberedPasswordStore({
       }
       if (typeof storageArea?.set !== 'function') return unavailable();
       try {
-        if (typeof storageArea.setAccessLevel === 'function') {
-          await storageArea.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+        if (!await restrictStorageAccess(storageArea)) {
+          return failure('CONFIG_UNAVAILABLE', '浏览器无法限制本地存储访问，请取消勾选「记住密码」或更新浏览器内核。');
         }
         await storageArea.set({
           [key]: {

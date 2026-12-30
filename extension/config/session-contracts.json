@@ -19,7 +19,7 @@
       "method": "GET",
       "strategy": "graph",
       "token": "EAAB",
-      "fallbackToken": "EAAI",
+      "fallbackTokens": ["EAAI"],
       "path": ["{bmId}", "owned_pixels"]
     },
     "listAdAccounts": {
@@ -180,7 +180,7 @@
       "method": "GET",
       "strategy": "graph",
       "token": "EAAB",
-      "fallbackToken": "EAAI",
+      "fallbackTokens": ["EAAI"],
       "path": ["act_{adAccountId}"]
     },
     "readAssignmentRelation": {
@@ -427,7 +427,18 @@
       "method": "POST",
       "strategy": "graph",
       "token": "EAAI",
+      "fallbackTokens": ["EAAB"],
       "path": ["{bmId}", "business_users"],
+      "errors": {
+        "415.2859009": {
+          "code": "ITEM_FAILED",
+          "message": "目标 BM 要求当前 Facebook 账号先开启双重验证（2FA），请先在商务管理平台完成 2FA 设置后再试（code 415/2859009）"
+        },
+        "415": {
+          "code": "ITEM_FAILED",
+          "message": "目标 BM 要求完成双重验证（2FA）后才能执行该操作，请先在商务管理平台完成 2FA 设置后再试（code 415）"
+        }
+      },
       "graphql": {
         "friendlyName": "BizKitSettingsInvitePeopleModalMutation",
         "docId": "39532083969769717"

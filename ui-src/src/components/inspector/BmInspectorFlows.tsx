@@ -1048,6 +1048,16 @@ function BmAddAssetFlow({
           </span>
         </div>
 
+        {lockedAdPlan.listWarning?.trim() ? (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-[10px] bg-amber-500/10 px-3 py-2 text-[12px] text-[var(--apple-label-primary)] ring-1 ring-amber-400/25"
+          >
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+            <span className="min-w-0 break-words">{lockedAdPlan.listWarning}</span>
+          </div>
+        ) : null}
+
         <div className="max-h-[300px] overflow-auto rounded-[12px] bg-[var(--apple-bg-elevated)] ring-1 ring-white/[0.06]">
           <Table aria-label="增加广告账户核对清单" className="w-full text-[12px]">
             <TableHeader className="bg-white/[0.03]">

@@ -193,11 +193,26 @@ export function createSessionProvider({
       // Keep session provider resilient against listener errors.
     }
   }
+  function discardSessions(userId, bmId) {
+    function matches(key) {
+      if (!userId) return true;
+      const [, account, scope] = key.split(':');
+      return account === String(userId) && (!bmId || scope === String(bmId));
+    }
+    for (const key of cache.keys()) {
+      if (matches(key)) cache.delete(key);
+    }
+    for (const [key, entry] of inflight) {
+      if (!matches(key)) continue;
+      inflight.delete(key);
+      entry.controller.abort();
+    }
+  }
+
   function changeSession(nextAccountId) {
     const previousAccountId = previousAccount ?? null;
     sessionRevision++;
-    cache.clear();
-    inflight.clear();
+    discardSessions();
     notifySessionChange(previousAccountId, nextAccountId);
   }
   cookiesApi?.onChanged?.addListener(({cookie}) => {
@@ -237,30 +252,12 @@ export function createSessionProvider({
   }
 
   function invalidate(userId, bmId) {
+    discardSessions(userId, bmId);
     if (!userId) {
-      cache.clear();
       notifySessionChange(previousAccount, null);
-      return;
+    } else if (!bmId) {
+      notifySessionChange(userId, previousAccount === userId ? null : previousAccount);
     }
-    if (bmId) {
-      cache.delete(`eaag:${userId}:${bmId}`);
-      cache.delete(`biz:${userId}:${bmId}`);
-      cache.delete(`dtsg:${userId}:${bmId}`);
-      return;
-    }
-    for (const key of cache.keys()) {
-      if (
-        key === `web:${userId}` ||
-        key === `eaab:${userId}` ||
-        key === `dtsg:${userId}` ||
-        key.startsWith(`dtsg:${userId}:`) ||
-        key.startsWith(`eaag:${userId}:`) ||
-        key.startsWith(`biz:${userId}:`)
-      ) {
-        cache.delete(key);
-      }
-    }
-    notifySessionChange(userId, previousAccount === userId ? null : previousAccount);
   }
 
   function mergeDtsgEntry(prev = {}, next = {}) {
@@ -307,28 +304,45 @@ export function createSessionProvider({
         return { ok: true, data: hit.value };
       }
     }
-    let promise = inflight.get(key);
-    if (!promise) {
-      promise = Promise.resolve()
-        .then(loader)
+    let entry = inflight.get(key);
+    if (!entry) {
+      // The session owns the read. A caller can cancel only its own wait.
+      const controller = new AbortController();
+      const stale = () => controller.signal.aborted || revision !== sessionRevision;
+      const changed = () => failure('IDENTITY_UNVERIFIED', '登录身份已变更，请重新核验');
+      const promise = Promise.resolve()
+        .then(() => loader(controller.signal))
         .then(result => {
-          if (revision !== sessionRevision) return failure('IDENTITY_UNVERIFIED', '登录身份已变更，请重新核验');
+          // A failed HTTP check can invalidate its own entry. Preserve its stop reason.
+          if (revision !== sessionRevision || (controller.signal.aborted && result.ok)) return changed();
           if (result.ok) cache.set(key, { value: result.data, fetchedAt: now() });
           return result;
         })
-        .catch(() => {
+        .catch(err => {
+          if (err?.name === 'AbortError' || stale()) return changed();
           logLiveWarning(key.split(':')[0], { stage: 'fetch-exception' });
           return failure('READ_FAILED', '读取浏览器会话凭证失败');
         })
-        .finally(() => { if (inflight.get(key) === promise) inflight.delete(key); });
-      inflight.set(key, promise);
+        .finally(() => { if (inflight.get(key) === entry) inflight.delete(key); });
+      entry = { controller, promise };
+      inflight.set(key, entry);
     }
-    const result = await promise;
-    if (signal?.aborted) return failure('IDENTITY_UNVERIFIED', '操作环境已切换');
-    return result;
+    if (!signal) return entry.promise;
+    let onAbort;
+    const cancelled = new Promise(resolve => {
+      onAbort = () => resolve(failure('IDENTITY_UNVERIFIED', '操作环境已切换'));
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      const result = await Promise.race([entry.promise, cancelled]);
+      return signal.aborted ? failure('IDENTITY_UNVERIFIED', '操作环境已切换') : result;
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
   }
 
   async function fetchTextRaw(url, signal, accountId) {
+    signal.throwIfAborted();
     const revision = sessionRevision;
     const response = await fetchImpl(url, {
       method: 'GET',
@@ -337,6 +351,7 @@ export function createSessionProvider({
       redirect: 'follow',
       signal
     });
+    signal.throwIfAborted();
     const reject = issue => {
       invalidate(accountId);
       return { ok: false, issue, response };
@@ -349,7 +364,8 @@ export function createSessionProvider({
     }
     if (preliminaryIssue) return reject(preliminaryIssue);
     const text = await response.text();
-    if (await getCurrentUserId() !== accountId || revision !== sessionRevision || signal?.aborted) {
+    signal.throwIfAborted();
+    if (await getCurrentUserId() !== accountId || revision !== sessionRevision || signal.aborted) {
       return { ok:false, issue:failure('IDENTITY_UNVERIFIED', '登录身份已变更，请重新核验'), response };
     }
     const issue = detectAuthPageIssue(response, text, now);
@@ -370,12 +386,13 @@ export function createSessionProvider({
   async function getWebSession({ signal, forceRefresh = false } = {}) {
     const userId = await getCurrentUserId();
     if (!userId) return failure('LOGIN_REQUIRED', '未检测到当前浏览器的 Facebook 登录会话');
-    return withCache(`web:${userId}`, { signal, forceRefresh }, async () => {
-      const page = await fetchTextRaw(WEB_ENDPOINT, signal, userId);
+    return withCache(`web:${userId}`, { signal, forceRefresh }, async loaderSignal => {
+      const page = await fetchTextRaw(WEB_ENDPOINT, loaderSignal, userId);
       if (!page.ok) {
         logLiveWarning('getWebSession', { stage: 'http-error', status: page.response?.status });
         return page.issue;
       }
+      loaderSignal.throwIfAborted();
       const tokens = extractWebTokens(page.text);
       rememberDtsg(userId, tokens);
       if (tokens.eaai) {
@@ -388,15 +405,16 @@ export function createSessionProvider({
   async function getEaabToken({ signal, forceRefresh = false } = {}) {
     const userId = await getCurrentUserId();
     if (!userId) return failure('LOGIN_REQUIRED', '未检测到当前浏览器的 Facebook 登录会话');
-    return withCache(`eaab:${userId}`, { signal, forceRefresh }, async () => {
+    return withCache(`eaab:${userId}`, { signal, forceRefresh }, async loaderSignal => {
       let currentUrl = EAAB_ENDPOINT;
       let lastPage = null;
       for (let hop = 0; hop <= 3; hop++) {
-        const page = await fetchTextRaw(currentUrl, signal, userId);
+        const page = await fetchTextRaw(currentUrl, loaderSignal, userId);
         if (!page.ok) {
           logLiveWarning('getEaabToken', { stage: 'http-error', status: page.response?.status });
           return page.issue;
         }
+        loaderSignal.throwIfAborted();
         lastPage = page;
         rememberDtsg(userId, extractDtsgTokens(page.text));
         const token = extractEaabToken(page.text);
@@ -426,13 +444,14 @@ export function createSessionProvider({
     const userId = await getCurrentUserId();
     if (!userId) return failure('LOGIN_REQUIRED', '未检测到当前浏览器的 Facebook 登录会话');
     const scopeKey = bmId || 'default';
-    return withCache(`biz:${userId}:${scopeKey}`, { signal, forceRefresh }, async () => {
+    return withCache(`biz:${userId}:${scopeKey}`, { signal, forceRefresh }, async loaderSignal => {
       const targetUrl = EAAG_ENDPOINT(bmId);
-      const page = await fetchTextRaw(targetUrl, signal, userId);
+      const page = await fetchTextRaw(targetUrl, loaderSignal, userId);
       if (!page.ok) {
         logLiveWarning('getBusinessSettingsSession', { stage: 'http-error', status: page.response?.status });
         return page.issue;
       }
+      loaderSignal.throwIfAborted();
       const eaag = extractEaagToken(page.text);
       const dtsg = extractDtsgTokens(page.text);
       rememberDtsg(userId, dtsg, bmId);
@@ -457,13 +476,14 @@ export function createSessionProvider({
     const userId = await getCurrentUserId();
     if (!userId) return failure('LOGIN_REQUIRED', '未检测到当前浏览器的 Facebook 登录会话');
     const scopeKey = bmId || 'default';
-    return withCache(`eaag:${userId}:${scopeKey}`, { signal, forceRefresh }, async () => {
+    return withCache(`eaag:${userId}:${scopeKey}`, { signal, forceRefresh }, async loaderSignal => {
       const targetUrl = EAAG_ENDPOINT(bmId);
-      const page = await fetchTextRaw(targetUrl, signal, userId);
+      const page = await fetchTextRaw(targetUrl, loaderSignal, userId);
       if (!page.ok) {
         logLiveWarning('getEaagToken', { stage: 'http-error', status: page.response?.status });
         return page.issue;
       }
+      loaderSignal.throwIfAborted();
       rememberDtsg(userId, extractDtsgTokens(page.text), bmId);
       const token = extractEaagToken(page.text);
       if (token) return { ok: true, data: token };
@@ -595,6 +615,7 @@ export function createSessionProvider({
     getBusinessSettingsSession,
     getDtsgTokens: options => readForCurrentAccount(getDtsgTokens, options),
     getIdentityToken: options => readForCurrentAccount(getIdentityToken, options),
-    invalidate
+    invalidate,
+    invalidateAccount: userId => invalidate(userId)
   };
 }

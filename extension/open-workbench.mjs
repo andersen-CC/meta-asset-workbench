@@ -2,8 +2,15 @@ export function createWorkbenchLauncher(api) {
   const url = api.runtime.getURL('workbench.html');
   let opening;
   async function openWorkbench(tab) {
-    const tabs = await api.runtime.getContexts({ contextTypes: ['TAB'] });
-    const workbench = tabs.find((context) => context.documentUrl?.split(/[?#]/, 1)[0] === url);
+    let workbench;
+    if (typeof api.runtime.getContexts === 'function') {
+      try {
+        const tabs = await api.runtime.getContexts({ contextTypes: ['TAB'] });
+        workbench = tabs?.find((context) => context.documentUrl?.split(/[?#]/, 1)[0] === url);
+      } catch {
+        // Some Chromium forks expose getContexts but reject it. Open a fresh tab.
+      }
+    }
     if (workbench) {
       await api.tabs.update(workbench.tabId, { active: true });
       await api.windows.update(workbench.windowId, { focused: true });
